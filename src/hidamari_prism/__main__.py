@@ -5,7 +5,7 @@ import sys
 
 from hidamari_prism import server
 from hidamari_prism.commons import LOGGER_NAME, VIDEO_WALLPAPER_DIR
-from hidamari_prism.utils import is_flatpak, is_gnome, is_wayland
+from hidamari_prism.utils import is_flatpak, is_gnome, is_kde, is_wayland
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -63,6 +63,7 @@ def main(version="devel", pkgdatadir="/usr/share/hidamari_prism", localedir="/us
     sys_info = []
     sys_info.append("--- System information ---")
     sys_info.append(f"is_gnome = {is_gnome()}")
+    sys_info.append(f"is_kde = {is_kde()}")
     sys_info.append(f"is_wayland = {is_wayland()}")
     sys_info.append(f"is_flatpak = {is_flatpak()}")
     sys_info.append("--------------------------")

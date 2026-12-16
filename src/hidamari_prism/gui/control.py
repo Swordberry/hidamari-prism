@@ -25,10 +25,6 @@ from hidamari_prism.commons import (
     CONFIG_KEY_FIRST_TIME,
     CONFIG_KEY_HARDWARE_ACCEL,
     CONFIG_KEY_HARDWARE_ACCEL_AUTOFALLBACK,
-    HARDWARE_ACCEL_AUTO,
-    HARDWARE_ACCEL_ON,
-    HARDWARE_ACCEL_OFF,
-    HARDWARE_ACCEL_OPTIONS,
     CONFIG_KEY_MODE,
     CONFIG_KEY_MUTE,
     CONFIG_KEY_MUTE_WHEN_MAXIMIZED,
@@ -43,14 +39,18 @@ from hidamari_prism.commons import (
     CONFIG_KEY_VOLUME,
     CONFIG_PATH,
     DBUS_NAME_SERVER,
+    HARDWARE_ACCEL_AUTO,
+    HARDWARE_ACCEL_OFF,
+    HARDWARE_ACCEL_ON,
+    HARDWARE_ACCEL_OPTIONS,
     LOGGER_NAME,
     MODE_STREAM,
     MODE_VIDEO,
     MODE_WEBPAGE,
     PROJECT,
+    SHUFFLE_INTERVAL_MAX_MIN,
     SHUFFLE_INTERVAL_MIN_MIN,
     SHUFFLE_INTERVAL_STEP_MIN,
-    SHUFFLE_INTERVAL_MAX_MIN,
     TRANSLATION_DOMAIN,
     VIDEO_WALLPAPER_DIR,
 )
@@ -58,10 +58,12 @@ from hidamari_prism.gui.gui_utils import debounce, get_thumbnail
 from hidamari_prism.monitor import Monitors
 from hidamari_prism.utils import (
     ConfigUtil,
+    ensure_kde_window_detection,
     ensure_window_state_extension,
     get_video_paths,
     init_translations,
     is_gnome,
+    is_kde,
     is_static_image,
     is_wayland,
     setup_autostart,
@@ -169,6 +171,15 @@ class ControlPanel(Gtk.Application):
     def _save_config(self):
         ConfigUtil().save(self.config)
 
+    def _get_server(self):
+        # Reconnect each time to avoid stale proxies after server restarts.
+        try:
+            self.server = SessionBus().get(DBUS_NAME_SERVER)
+        except Exception as e:
+            logger.error(f"[GUI] Couldn't connect to server: {e}")
+            self.server = None
+        return self.server
+
     @debounce(1)
     def _save_config_delay(self):
         self._save_config()
@@ -252,23 +263,30 @@ class ControlPanel(Gtk.Application):
             action.connect("change-state", handler)
             self.add_action(action)
 
-        if is_wayland() and not is_gnome():
-            # On non-GNOME Wayland (KDE, Sway, ...) there is no supported
+        if is_wayland() and not (is_gnome() or is_kde()):
+            # On other Wayland compositors (Sway, ...) there is no supported
             # window-state source, so hide the window-state toggles. On GNOME
-            # Wayland they work via the bundled GNOME Shell extension.
+            # Wayland they work via the bundled GNOME Shell extension and on
+            # KDE Wayland via the bundled KWin script.
             self.builder.get_object("TogglePauseWhenMaximized").set_visible(False)
             self.builder.get_object("ToggleMuteWhenMaximized").set_visible(False)
 
-        if not is_gnome():
-            # Disable static wallpaper functionality for non-GNOME DE
+        if not (is_gnome() or is_kde()):
+            # Disable static wallpaper functionality for other DEs
             self.builder.get_object("ToggleStaticWallpaper").set_visible(False)
             self.builder.get_object("LabelBlurRadius").set_visible(False)
             self.builder.get_object("SpinBlurRadius").set_visible(False)
 
         self.icon_view = self.builder.get_object("IconView")
         self.icon_view.connect("button-press-event", self.on_icon_view_button_press)
-        self._reload_all_widgets()
-        self._reload_playlists()
+        try:
+            self._reload_all_widgets()
+        except Exception:
+            logger.exception("[GUI] widget reload failed")
+        try:
+            self._reload_playlists()
+        except Exception:
+            logger.exception("[GUI] playlist reload failed")
 
     def do_activate(self):
         if self.window is None:
@@ -276,7 +294,55 @@ class ControlPanel(Gtk.Application):
             self.window.set_title("Hidamari Prism")
             self.window.set_application(self)
             self.window.set_position(Gtk.WindowPosition.CENTER)
+            # Ensure the window is large enough to show playlist controls.
+            try:
+                self.window.set_default_size(1100, 720)
+                self.window.resize(1100, 720)
+            except Exception:
+                pass
+            self._apply_system_titlebar()
+        try:
+            self.window.set_default_size(1100, 720)
+            self.window.resize(1100, 720)
+        except Exception:
+            pass
         self.window.present()
+        try:
+            self._reload_playlists()
+        except Exception:
+            logger.exception("[GUI] playlist reload failed")
+
+    def _apply_system_titlebar(self):
+        """Follow the desktop's native window decorations where appropriate.
+
+        On KDE Plasma the system interface uses server-side decorations (KWin),
+        so the CSD GtkHeaderBar buttons look out of place (and can appear
+        Windows-like). Use native decorations there while keeping the headerbar
+        content (stack switcher / menu / playback buttons) as an in-window
+        toolbar. GNOME and other desktops keep the CSD headerbar.
+        """
+        settings = Gtk.Settings.get_default()
+        if settings is not None:
+            theme = (settings.get_property("gtk-theme-name") or "").lower()
+            if "dark" in theme:
+                # Hint GTK to prefer dark variants where a theme provides them.
+                settings.set_property("gtk-application-prefer-dark-theme", True)
+
+        if not is_kde() or self.window is None:
+            return
+        header = self.window.get_titlebar()
+        content = self.window.get_child()
+        if not isinstance(header, Gtk.HeaderBar) or content is None:
+            return
+        # Switch to system (server-side) decorations.
+        self.window.set_titlebar(None)
+        header.set_show_close_button(False)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.window.remove(content)
+        box.pack_start(header, False, False, 0)
+        box.pack_start(content, True, True, 0)
+        box.show_all()
+        self.window.add(box)
 
         if self.server is None:
             self._show_error(_("Couldn't connect to server"))
@@ -364,8 +430,9 @@ class ControlPanel(Gtk.Application):
         paths["Default"] = video_path
         self.config[CONFIG_KEY_DATA_SOURCE] = paths
         self._save_config()
-        if self.server is not None:
-            self.server.video(video_path, monitor.name)
+        server = self._get_server()
+        if server is not None:
+            server.video(video_path, monitor.name)
 
     def on_local_web_page_apply(self, *_args):
         file_chooser: Gtk.FileChooserButton = self.builder.get_object("FileChooser")
@@ -380,8 +447,9 @@ class ControlPanel(Gtk.Application):
             file_path  #! we dont want to break the config, webpage and stream modes will kept in Default source
         )
         self._save_config()
-        if self.server is not None:
-            self.server.webpage(choose.get_path())
+        server = self._get_server()
+        if server is not None:
+            server.webpage(choose.get_path())
 
     def on_play_pause(self, *_):
         if self.server is None:
@@ -394,8 +462,9 @@ class ControlPanel(Gtk.Application):
             self.server.start_playback()
 
     def on_feeling_lucky(self, *_):
-        if self.server is not None:
-            self.server.feeling_lucky()
+        server = self._get_server()
+        if server is not None:
+            server.feeling_lucky()
 
     def set_mute_toggle_icon(self):
         toggle_icon: Gtk.Image = self.builder.get_object("ToggleMuteIcon")
@@ -497,11 +566,33 @@ class ControlPanel(Gtk.Application):
             self.server.is_mute_when_maximized = self.config[CONFIG_KEY_MUTE_WHEN_MAXIMIZED]
 
     def _ensure_wayland_window_detection(self):
-        """Under GNOME Wayland, apps cannot see other windows, so the bundled
-        GNOME Shell extension must be enabled for the window-state toggles to
-        do anything. Ask the user for permission first, then install + enable
-        it. Returns True when window detection is ready."""
-        if not (is_wayland() and is_gnome()):
+        """Under Wayland, apps cannot see other windows, so a compositor-side
+        helper must be enabled for the window-state toggles to do anything.
+
+        GNOME needs the bundled GNOME Shell extension (user confirmation +
+        possibly a session restart); KDE Plasma uses a bundled KWin script that
+        can be loaded immediately through D-Bus. Returns True when window
+        detection is ready."""
+        if not is_wayland():
+            return True
+        if is_kde():
+            ok, message = ensure_kde_window_detection()
+            if not ok:
+                logger.error(f"[GUI] {message}")
+                error_dialog = Gtk.MessageDialog(
+                    transient_for=self.window,
+                    modal=True,
+                    message_type=Gtk.MessageType.ERROR,
+                    buttons=Gtk.ButtonsType.OK,
+                    text=_("Couldn't enable KWin window detection"),
+                )
+                error_dialog.format_secondary_text(message)
+                error_dialog.run()
+                error_dialog.destroy()
+                return False
+            logger.info("[GUI] KWin window-detection script installed+enabled")
+            return True
+        if not is_gnome():
             return True
         if window_state_extension_ready():
             return True
@@ -628,8 +719,16 @@ class ControlPanel(Gtk.Application):
         # Switch to the integrated Playlists tab rather than a floating window.
         stack: Gtk.Stack = self.builder.get_object("stack1")
         if stack is not None:
+            # Reload from disk so playlists created/edited elsewhere (or saved
+            # by a previous GUI instance) are visible.
+            self._load_config()
             self._reload_playlists()
             stack.set_visible_child_name("playlists")
+            combo = getattr(self, "_playlist_combo_widget", None) or self.builder.get_object("PlaylistCombo")
+            if combo is not None and combo.get_active_id() is None:
+                model = combo.get_model()
+                if model is not None and len(model) > 0:
+                    combo.set_active(0)
 
     def _playlists_state(self):
         """Return (playlists_dict, shuffle_dict), ensuring both exist in config."""
@@ -641,6 +740,28 @@ class ControlPanel(Gtk.Application):
             self.config.get(CONFIG_KEY_SHUFFLE), dict
         ):
             self.config[CONFIG_KEY_SHUFFLE] = {}
+        playlists = self.config[CONFIG_KEY_PLAYLISTS]
+        # If playlists were lost/corrupted to empty, restore a usable "All"
+        # playlist so the UI is never empty. Do not recreate "All" if the user
+        # still has other playlists (delete should work).
+        changed = False
+        if not playlists:
+            try:
+                playlists["All"] = list(get_video_paths())
+            except Exception:
+                playlists["All"] = []
+            self.config[CONFIG_KEY_PLAYLISTS] = playlists
+            changed = True
+        shuffle = self.config[CONFIG_KEY_SHUFFLE]
+        if playlists and not shuffle.get(CONFIG_KEY_SHUFFLE_ACTIVE):
+            shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = "All" if "All" in playlists else next(iter(playlists))
+            self.config[CONFIG_KEY_SHUFFLE] = shuffle
+            changed = True
+        if changed:
+            try:
+                self._save_config()
+            except Exception:
+                pass
         return self.config[CONFIG_KEY_PLAYLISTS], self.config[CONFIG_KEY_SHUFFLE]
 
     @staticmethod
@@ -657,26 +778,163 @@ class ControlPanel(Gtk.Application):
         except TypeError:
             return 0
 
+    def _ensure_playlist_combo(self):
+        """Real dropdown. The old combo popup collapsed to a line on KDE;
+        ComboBoxText plus wrap-width draws a normal menu of playlist names.
+        """
+        if getattr(self, "_playlist_combo_ready", False):
+            return self._playlist_combo_widget
+        old = self.builder.get_object("PlaylistCombo")
+        parent = old.get_parent() if old is not None else None
+        pos = 0
+        if parent is not None and old is not None:
+            try:
+                pos = parent.get_children().index(old)
+            except ValueError:
+                pos = 0
+            try:
+                parent.remove(old)
+            except Exception:
+                old.hide()
+        combo = Gtk.ComboBoxText()
+        combo.set_name("PlaylistCombo")
+        combo.set_tooltip_text("Select a playlist")
+        combo.set_hexpand(True)
+        combo.set_halign(Gtk.Align.FILL)
+        combo.set_size_request(360, 40)
+        combo.set_popup_fixed_width(False)
+        # wrap-width makes GTK use a real menu of rows instead of the
+        # collapsed tree popup that showed up as a thin line.
+        combo.set_wrap_width(1)
+        combo.connect("changed", self.on_playlist_combo_changed)
+        if parent is not None:
+            label = Gtk.Label(label="Playlist")
+            label.set_margin_end(6)
+            parent.pack_start(label, False, False, 0)
+            parent.reorder_child(label, pos)
+            parent.pack_start(combo, True, True, 0)
+            parent.reorder_child(combo, pos + 1)
+            label.show()
+        combo.show()
+        self._playlist_combo_widget = combo
+        self._playlist_combo_ready = True
+        logger.info("[GUI] Installed playlist dropdown")
+        return combo
+
     def _reload_playlists(self, *_):
+
         playlists, shuffle = self._playlists_state()
-        combo: Gtk.ComboBox = self.builder.get_object("PlaylistCombo")
+        if is_kde():
+            combo = self._ensure_playlist_combo()
+            self._signal_block(combo, self.on_playlist_combo_changed)
+            combo.remove_all()
+            for name in playlists:
+                combo.append(name, name)
+            active = shuffle.get(CONFIG_KEY_SHUFFLE_ACTIVE, "")
+            if active not in playlists and playlists:
+                active = next(iter(playlists))
+            if active in playlists:
+                combo.set_active_id(active)
+            else:
+                combo.set_active(-1)
+            self._signal_unblock(combo, self.on_playlist_combo_changed)
+            logger.info(
+                f"[GUI] Playlist dropdown: {list(playlists)} active={combo.get_active_id()}"
+            )
+            self._refresh_playlist_tab()
+            return
+        combo = getattr(self, "_playlist_combo_widget", None) or self.builder.get_object("PlaylistCombo")
         self._signal_block(combo, self.on_playlist_combo_changed)
-        # Model columns: 0=playlist name (id), 1=display text (ellipsized).
-        store = Gtk.ListStore(str, str)
-        for name in playlists.keys():
-            store.append([name, name])
-        combo.set_model(store)
-        combo.set_id_column(0)
+        # Rebuild combo as a fresh GtkComboBoxText-style widget to avoid broken
+        # compiled gresource layout/renderers (can't recompile gresource here).
+        parent = combo.get_parent()
+        if parent is not None and not getattr(self, "_playlist_combo_rebuilt", False):
+            try:
+                new_combo = Gtk.ComboBoxText()
+                new_combo.set_name("PlaylistCombo")
+                new_combo.set_hexpand(True)
+                new_combo.set_halign(Gtk.Align.FILL)
+                new_combo.set_size_request(420, 36)
+                new_combo.show()
+                # Replace in container at same position.
+                # GtkBox: pack_start order matters; find position.
+                children = parent.get_children()
+                pos = children.index(combo) if combo in children else 0
+                parent.remove(combo)
+                parent.pack_start(new_combo, True, True, 0)
+                # Reorder to original position
+                parent.reorder_child(new_combo, pos)
+                new_combo.connect("changed", self.on_playlist_combo_changed)
+                combo = new_combo
+                self._playlist_combo_widget = new_combo
+                self._playlist_combo_rebuilt = True
+            except Exception as e:
+                logger.warning(f"[GUI] Could not rebuild playlist combo: {e}")
+
+        # Use ComboBoxText API when available, else ListStore model.
+        try:
+            if isinstance(combo, Gtk.ComboBoxText):
+                combo.remove_all()
+                for name in playlists.keys():
+                    combo.append(name, name)
+            else:
+                store = Gtk.ListStore(str, str)
+                for name in playlists.keys():
+                    store.append([name, name])
+                combo.set_model(store)
+                combo.set_id_column(0)
+                cells = combo.get_cells()
+                if not cells:
+                    renderer = Gtk.CellRendererText()
+                    renderer.set_property("ellipsize", 3)
+                    combo.pack_start(renderer, True)
+                    combo.add_attribute(renderer, "text", 1)
+                else:
+                    for cell in cells:
+                        try:
+                            combo.clear_attributes(cell)
+                        except Exception:
+                            pass
+                        combo.add_attribute(cell, "text", 1)
+            combo.set_popup_fixed_width(False)
+            combo.set_hexpand(True)
+            combo.set_halign(Gtk.Align.FILL)
+            combo.set_size_request(420, 36)
+            combo.show_all()
+        except Exception as e:
+            logger.warning(f"[GUI] Playlist combo populate failed: {e}")
         active = shuffle.get(CONFIG_KEY_SHUFFLE_ACTIVE, "")
         if active in playlists:
             combo.set_active_id(active)
+        elif playlists:
+            # Ensure something visible is selected even if active_playlist is stale.
+            first = "All" if "All" in playlists else next(iter(playlists))
+            combo.set_active_id(first)
+            try:
+                shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = first
+                self.config[CONFIG_KEY_SHUFFLE] = shuffle
+            except Exception:
+                pass
         else:
-            combo.set_active(0 if playlists else -1)
+            combo.set_active(-1)
         self._signal_unblock(combo, self.on_playlist_combo_changed)
+        logger.info(f"[GUI] Playlists loaded: {list(playlists.keys())} active={combo.get_active_id()}")
+        # Fallback visible indicator when old gresource layout clips the combo.
+        try:
+            self.window.set_title(f"Hidamari Prism — Playlist: {combo.get_active_id() or '(none)'}")
+        except Exception:
+            pass
         self._refresh_playlist_tab()
 
     def _current_playlist(self):
-        combo: Gtk.ComboBox = self.builder.get_object("PlaylistCombo")
+        if is_kde() and getattr(self, "_playlist_combo_ready", False):
+            combo = self._playlist_combo_widget
+            name = combo.get_active_id() if combo is not None else None
+            if not name:
+                return None, None
+            playlists, _shuffle = self._playlists_state()
+            return name, playlists.get(name, [])
+        combo = getattr(self, "_playlist_combo_widget", None) or self.builder.get_object("PlaylistCombo")
         name = combo.get_active_id()
         if not name:
             return None, None
@@ -756,11 +1014,17 @@ class ControlPanel(Gtk.Application):
         dialog.destroy()
         if response != Gtk.ResponseType.OK or not name:
             return
-        playlists, _shuffle = self._playlists_state()
+        playlists, shuffle = self._playlists_state()
         if name not in playlists:
             playlists[name] = []
+            # Persist immediately so a newly created playlist survives restart.
+            self.config[CONFIG_KEY_PLAYLISTS] = playlists
+            if not shuffle.get(CONFIG_KEY_SHUFFLE_ACTIVE):
+                shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = name
+            self.config[CONFIG_KEY_SHUFFLE] = shuffle
+            self._save_config()
         self._reload_playlists()
-        combo: Gtk.ComboBox = self.builder.get_object("PlaylistCombo")
+        combo = getattr(self, "_playlist_combo_widget", None) or self.builder.get_object("PlaylistCombo")
         combo.set_active_id(name)
 
     def on_playlist_rename(self, *_args):
@@ -788,9 +1052,11 @@ class ControlPanel(Gtk.Application):
         playlists[new_name] = playlists.pop(name)
         if shuffle.get(CONFIG_KEY_SHUFFLE_ACTIVE) == name:
             shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = new_name
-        self._save_config_delay()
+        self.config[CONFIG_KEY_PLAYLISTS] = playlists
+        self.config[CONFIG_KEY_SHUFFLE] = shuffle
+        self._save_config()
         self._reload_playlists()
-        combo: Gtk.ComboBox = self.builder.get_object("PlaylistCombo")
+        combo = getattr(self, "_playlist_combo_widget", None) or self.builder.get_object("PlaylistCombo")
         combo.set_active_id(new_name)
 
     def on_playlist_delete(self, *_args):
@@ -800,8 +1066,10 @@ class ControlPanel(Gtk.Application):
         playlists, shuffle = self._playlists_state()
         playlists.pop(name, None)
         if shuffle.get(CONFIG_KEY_SHUFFLE_ACTIVE) == name:
-            shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = ""
-        self._save_config_delay()
+            shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = next(iter(playlists), "")
+        self.config[CONFIG_KEY_PLAYLISTS] = playlists
+        self.config[CONFIG_KEY_SHUFFLE] = shuffle
+        self._save_config()
         self._reload_playlists()
 
     def _pick_wallpaper_files(self):
@@ -838,13 +1106,20 @@ class ControlPanel(Gtk.Application):
         if not name:
             return
         paths = self._pick_wallpaper_files()
-        playlists, _shuffle = self._playlists_state()
+        playlists, shuffle = self._playlists_state()
         existing = set(playlists.get(name, []))
+        changed = False
         for path in paths:
             if path not in existing:
                 playlists.setdefault(name, []).append(path)
                 existing.add(path)
-        self._save_config_delay()
+                changed = True
+        if changed:
+            self.config[CONFIG_KEY_PLAYLISTS] = playlists
+            # Keep the edited playlist as the active one.
+            shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = name
+            self.config[CONFIG_KEY_SHUFFLE] = shuffle
+            self._save_config()
         self._refresh_playlist_tab()
 
     def on_playlist_remove_selected(self, *_args):
@@ -862,9 +1137,12 @@ class ControlPanel(Gtk.Application):
                 paths.add(model.get_value(it, 2))
         if not paths:
             return
-        playlists, _shuffle = self._playlists_state()
+        playlists, shuffle = self._playlists_state()
         playlists[name] = [v for v in playlists.get(name, []) if v not in paths]
-        self._save_config_delay()
+        self.config[CONFIG_KEY_PLAYLISTS] = playlists
+        shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = name
+        self.config[CONFIG_KEY_SHUFFLE] = shuffle
+        self._save_config()
         self._refresh_playlist_tab()
 
     def _playlist_selected_paths(self):
@@ -891,33 +1169,36 @@ class ControlPanel(Gtk.Application):
         self.config[CONFIG_KEY_SHUFFLE] = shuffle
         self._save_config()
         selected = self._playlist_selected_paths()
-        if self.server is None:
+        server = self._get_server()
+        if server is None:
+            logger.error("[GUI] Apply playlist failed: no server connection")
+            self._show_error(_("Couldn't connect to server"))
             return
-        independent = shuffle.get(CONFIG_KEY_SHUFFLE_INDEPENDENT, False)
-        if shuffle.get(CONFIG_KEY_SHUFFLE_ENABLED):
-            if independent:
-                # Independent mode: one selected wallpaper becomes the
-                # main/"Default" monitor's seed, while every other monitor
-                # shuffles freely. Just leave shuffle to pick the rest.
-                if len(selected) == 1:
+        try:
+            logger.info(f"[GUI] Apply playlist: name={name} selected={len(selected)} shuffle={bool(shuffle.get(CONFIG_KEY_SHUFFLE_ENABLED))}")
+            if len(selected) == 1:
+                # Explicit user selection: play it now on all displays.
+                # Also seed Default so ordered/independent rotation has a start point.
+                if isinstance(self.config.get(CONFIG_KEY_DATA_SOURCE), dict):
                     self.config[CONFIG_KEY_DATA_SOURCE]["Default"] = selected[0]
                     self._save_config()
-                self.server.apply_playlist_shuffle()
-            elif len(selected) == 1:
-                # Non-independent shuffle: apply the single selected wallpaper to
-                # every display (shuffle will take over again on the next tick).
-                self.server.play_playlist_video(selected[0])
+                server.play_playlist_video(selected[0])
+                # Re-arm rotation/timer without replacing the explicitly selected video.
+                if shuffle.get(CONFIG_KEY_SHUFFLE_ENABLED) or name:
+                    server.reload_shuffle_settings()
+            elif len(selected) > 1:
+                # Multiple selected: play the first selected now, arm playlist.
+                if isinstance(self.config.get(CONFIG_KEY_DATA_SOURCE), dict):
+                    self.config[CONFIG_KEY_DATA_SOURCE]["Default"] = selected[0]
+                    self._save_config()
+                server.play_playlist_video(selected[0])
+                server.reload_shuffle_settings()
             else:
-                self.server.apply_playlist_shuffle()
-        elif len(selected) == 1:
-            # Ordered playback (shuffle off): seed the rotation with the
-            # selected wallpaper, then continue through the playlist in order.
-            if isinstance(self.config[CONFIG_KEY_DATA_SOURCE], dict):
-                self.config[CONFIG_KEY_DATA_SOURCE]["Default"] = selected[0]
-                self._save_config()
-            self.server.apply_playlist_shuffle()
-        else:
-            self.server.apply_playlist_shuffle()
+                # No selection: apply/arm the active playlist.
+                server.apply_playlist_shuffle()
+        except Exception as e:
+            logger.exception("[GUI] Apply playlist failed")
+            self._show_error(str(e))
 
     def on_playlist_icon_view_button_press(self, widget, event):
         if event.button == Gdk.BUTTON_SECONDARY:  # Right click -> play that video
@@ -929,8 +1210,10 @@ class ControlPanel(Gtk.Application):
                 model = widget.get_model()
                 it = model.get_iter(tree_path)
                 video_path = model.get_value(it, 2) if it else None
-                if video_path and self.server is not None:
-                    self.server.play_playlist_video(video_path)
+                if video_path:
+                    server = self._get_server()
+                    if server is not None:
+                        server.play_playlist_video(video_path)
                 return True
         return False
 
@@ -944,16 +1227,19 @@ class ControlPanel(Gtk.Application):
             shuffle[CONFIG_KEY_SHUFFLE_ACTIVE] = name
         # Turning shuffle off deliberately keeps the playlist armed (active), so
         # it keeps playing -- but in order instead of randomly.
-        self._save_config_delay()
+        self.config[CONFIG_KEY_SHUFFLE] = shuffle
+        self._save_config()
         return False
 
     def on_playlist_interval_changed(self, *_args):
         spin: Gtk.SpinButton = self.builder.get_object("PlaylistIntervalSpin")
-        _playlists, shuffle = self._playlists_state()
+        playlists, shuffle = self._playlists_state()
         shuffle[CONFIG_KEY_SHUFFLE_INTERVAL] = int(
             min(max(spin.get_value(), SHUFFLE_INTERVAL_MIN_MIN), SHUFFLE_INTERVAL_MAX_MIN)
         )
-        self._save_config_delay()
+        self.config[CONFIG_KEY_PLAYLISTS] = playlists
+        self.config[CONFIG_KEY_SHUFFLE] = shuffle
+        self._save_config()
 
     def _check_url(self, url):
         # Check if the url is valid
@@ -1071,8 +1357,12 @@ class ControlPanel(Gtk.Application):
         spin_blur_radius.set_value(self.config[CONFIG_KEY_BLUR_RADIUS])
         adjustment_blur.handler_unblock_by_func(self.on_blur_radius_changed)
 
-        toggle_mute: Gtk.ToggleButton = self.builder.get_object("ToggleAutostart")
-        toggle_mute.set_state = self.is_autostart
+        # ToggleAutostart is a ModelButton bound to app.autostart. Its state is
+        # already set when the action is created; calling set_active crashes
+        # startup and skips the playlist picker.
+        action = self.lookup_action("autostart")
+        if action is not None:
+            action.set_state(GLib.Variant.new_boolean(bool(self.is_autostart)))
 
         self._reload_hardware_accel_combo()
 

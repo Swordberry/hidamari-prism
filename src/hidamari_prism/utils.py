@@ -20,18 +20,18 @@ from hidamari_prism.commons import (
     AUTOSTART_DIR,
     CONFIG_DIR,
     CONFIG_KEY_DATA_SOURCE,
+    CONFIG_KEY_HARDWARE_ACCEL,
+    CONFIG_KEY_HARDWARE_ACCEL_AUTOFALLBACK,
     CONFIG_KEY_MUTE_WHEN_MAXIMIZED,
     CONFIG_KEY_PLAYLISTS,
     CONFIG_KEY_SHUFFLE,
     CONFIG_KEY_SHUFFLE_INDEPENDENT,
-    CONFIG_KEY_HARDWARE_ACCEL,
-    CONFIG_KEY_HARDWARE_ACCEL_AUTOFALLBACK,
-    HARDWARE_ACCEL_AUTO,
-    HARDWARE_ACCEL_ON,
-    HARDWARE_ACCEL_OFF,
     CONFIG_PATH,
     CONFIG_TEMPLATE,
     CONFIG_VERSION,
+    HARDWARE_ACCEL_AUTO,
+    HARDWARE_ACCEL_OFF,
+    HARDWARE_ACCEL_ON,
     LOGGER_NAME,
     MODE_VIDEO,
     PROJECT,
@@ -77,6 +77,16 @@ def is_wayland():
     return os.environ.get("XDG_SESSION_TYPE") == "wayland"
 
 
+def is_kde():
+    """
+    Check if current DE is KDE Plasma or not.
+    On Plasma 5/6, $XDG_CURRENT_DESKTOP is typically "KDE".
+    Some distributions set "KDE:Plasma" or "X-KDE-..."; match both words.
+    """
+    desktop = str(os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+    return "kde" in desktop or "plasma" in desktop
+
+
 def is_flatpak():
     """
     Check if Hidamari_Prism is a Flatpak
@@ -84,6 +94,60 @@ def is_flatpak():
     https://gitlab.gnome.org/jrb/crosswords/-/blob/master/src/crosswords-init.c#L179
     """
     return os.path.isfile("/.flatpak-info")
+
+
+ENVIRONMENT_PROFILE_PATH = os.path.join(CONFIG_DIR, "environment.json")
+
+
+def detect_environment_profile():
+    """Detect the runtime environment and return the matching code profile.
+
+    The profile is stored on first launch so the app can consistently pick the
+    environment-specific code paths (GNOME/X11, KDE/Wayland, etc.) without
+    re-probing in ad-hoc ways. Detection itself is still based on live system
+    signals; this record makes the selection explicit and stable.
+    """
+    desktop = "gnome" if is_gnome() else "kde" if is_kde() else "other"
+    session = "wayland" if is_wayland() else "x11"
+    if desktop == "gnome":
+        profile = "gnome-wayland" if session == "wayland" else "gnome-x11"
+    elif desktop == "kde":
+        profile = "kde-wayland" if session == "wayland" else "kde-x11"
+    else:
+        profile = f"other-{session}"
+    return {
+        "profile": profile,
+        "desktop": desktop,
+        "session": session,
+        "is_flatpak": is_flatpak(),
+    }
+
+
+def ensure_environment_profile():
+    """Check/store the environment profile on first launch and return it.
+
+    Existing installs get the file created on their next launch. The stored
+    profile is updated if the detected environment changes (e.g. GNOME -> KDE
+    session), so the app switches to the proper code for the current system.
+    """
+    detected = detect_environment_profile()
+    stored = None
+    try:
+        with open(ENVIRONMENT_PROFILE_PATH, encoding="utf-8") as f:
+            stored = json.load(f)
+    except (OSError, ValueError, TypeError):
+        stored = None
+
+    if stored != detected:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(ENVIRONMENT_PROFILE_PATH, "w", encoding="utf-8") as f:
+            json.dump(detected, f, indent=3)
+            f.write("\n")
+        action = "Initialized" if stored is None else "Updated"
+        logger.info(f"[Env] {action} environment profile: {detected['profile']}")
+    else:
+        logger.debug(f"[Env] Environment profile: {detected['profile']}")
+    return detected
 
 
 def setup_autostart(autostart):
@@ -127,6 +191,30 @@ def setup_autostart(autostart):
     else:
         if os.path.isfile(AUTOSTART_DESKTOP_PATH):
             os.remove(AUTOSTART_DESKTOP_PATH)
+
+    # Clean stale duplicate Hidamari autostart entries that would launch the GUI
+    # (missing -b/--background). Keeps the canonical file and any entry that
+    # already uses background mode.
+    try:
+        for name in os.listdir(AUTOSTART_DIR):
+            if not name.endswith(".desktop") or "Hidamari_Prism" not in name:
+                continue
+            path = os.path.join(AUTOSTART_DIR, name)
+            if os.path.realpath(path) == os.path.realpath(AUTOSTART_DESKTOP_PATH):
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+            except OSError:
+                continue
+            if "hidamari_prism" not in content.lower() and PROJECT not in content:
+                continue
+            has_bg = ("hidamari_prism -b" in content) or ("hidamari_prism --background" in content)
+            if not has_bg:
+                os.remove(path)
+                logger.info(f"[Utils] Removed stale autostart entry without -b: {path}")
+    except OSError as e:
+        logger.debug(f"[Utils] autostart cleanup skipped: {e}")
 
 
 def get_video_paths():
@@ -398,9 +486,10 @@ class WindowHandler:
             base_state = not Wnck.Window.is_minimized(window) and Wnck.Window.is_on_workspace(
                 window, self.screen.get_active_workspace()
             )
-            blocked = (
-                Wnck.Window.is_maximized(window) or Wnck.Window.is_fullscreen(window)
-            ) and base_state
+            # Pause only for fullscreen windows: a maximized window still
+            # leaves the wallpaper visible on other monitors (and the user may
+            # want animation visible around it), but a fullscreen window covers it.
+            blocked = Wnck.Window.is_fullscreen(window) and base_state
             if not blocked:
                 continue
             if can_attribute:
@@ -599,6 +688,548 @@ def ensure_window_state_extension(pkgdatadir):
     return True, "RELOAD_REQUIRED"
 
 
+"""
+KDE Plasma (KWin) helpers
+"""
+
+KDE_WINDOW_STATE_SCRIPT_ID = "hidamari-prism-window-state"
+
+# Saved the first time a static frame is applied so a crash (or a kill while
+# the generated frame is still set) cannot make the app mistake its own
+# wallpaper for the user's original on the next launch.
+KDE_WALLPAPER_SNAPSHOT_PATH = os.path.join(
+    CONFIG_DIR, "kde-original-wallpapers.json"
+)
+
+_KWIN_SCRIPT = r"""
+// Hidamari Prism - KWin window-state reporter.
+//
+// KWin's scripting API can see every window even on Wayland. This script
+// reports every maximized/fullscreen window on the current desktop to the
+// running Hidamari Prism video player, which maps each window to a Gdk monitor
+// and pauses only the wallpaper(s) behind it.
+//
+// Each entry is sent as "outputName|x,y,w,h" (entries separated by ";").
+// The output name lets the player match KWin's output to the Gdk monitor even
+// though XWayland scales the coordinates Gdk reports for the wallpaper windows.
+// The rectangle is a fallback for KWin builds without output names.
+
+var _hpConnected = [];
+var _hpLastPayload = null;
+
+function _hpAllWindows() {
+    if (typeof workspace.windowList === "function")
+        return workspace.windowList();
+    if (typeof workspace.clientList === "function")
+        return workspace.clientList();
+    return [];
+}
+
+function _hpIsOnCurrentDesktop(w) {
+    try {
+        if (!w.desktops || w.desktops.length === 0)
+            return true; // on all desktops
+        var current = workspace.currentDesktop;
+        for (var i = 0; i < w.desktops.length; i++) {
+            if (w.desktops[i] === current)
+                return true;
+        }
+        return false;
+    } catch (e) {
+        return true;
+    }
+}
+
+function _hpReport() {
+    var rects = [];
+    var wins = _hpAllWindows();
+    for (var i = 0; i < wins.length; i++) {
+        var w = wins[i];
+        if (!w || w.deleted)
+            continue;
+        if (w.desktopWindow || w.dock || w.minimized)
+            continue;
+        if (!_hpIsOnCurrentDesktop(w))
+            continue;
+        var blocked = false;
+        try {
+            // Fullscreen only (not maximized): keep wallpaper animating unless
+            // a window actually covers the screen.
+            blocked = !!w.fullScreen;
+        } catch (e) {
+            blocked = false;
+        }
+        if (!blocked)
+            continue;
+        var name = "";
+        try {
+            if (w.output && w.output.name)
+                name = ("" + w.output.name).replace(/[|;]/g, "");
+        } catch (e) {}
+        try {
+            var g = w.frameGeometry;
+            rects.push(name + "|" + Math.round(g.x) + "," + Math.round(g.y) + "," +
+                       Math.round(g.width) + "," + Math.round(g.height));
+        } catch (e) {}
+    }
+    // KWin fires geometry/activation signals very frequently (e.g. on every
+    // pixel of a window drag). Only cross the D-Bus boundary when the set of
+    // blocking windows actually changed; the player would discard identical
+    // payloads anyway, but sending them still costs KWin and player CPU.
+    var payload = rects.join(";");
+    if (payload === _hpLastPayload)
+        return;
+    try {
+        callDBus("io.github.swordberry.Hidamari_Prism.player",
+                 "/io/github/swordberry/Hidamari_Prism/player",
+                 "io.github.swordberry.hidamari_prism.player",
+                 "report_window_state", payload);
+        _hpLastPayload = payload;
+    } catch (e) {}
+}
+
+function _hpOnGeometryChanged(w) {
+    // Moving/resizing an ordinary window cannot change which monitors are
+    // blocked. Only fullscreen windows need to report when their frame moves
+    // between outputs.
+    try {
+        if (w && w.fullScreen)
+            _hpReport();
+    } catch (e) {}
+}
+
+function _hpSafeConnect(obj, signal, callback) {
+    try {
+        if (obj && obj[signal] && typeof obj[signal].connect === "function")
+            obj[signal].connect(callback);
+    } catch (e) {}
+}
+
+function _hpConnectWindow(w) {
+    if (!w || _hpConnected.indexOf(w) !== -1)
+        return;
+    _hpConnected.push(w);
+    // KWin 6 names; the KWin 5 equivalents are harmless if absent.
+    _hpSafeConnect(w, "fullScreenChanged", _hpReport);
+    _hpSafeConnect(w, "minimizedChanged", _hpReport);
+    // Bind the window explicitly: KWin versions differ on whether this signal
+    // passes the old geometry, the window, or no argument at all.
+    _hpSafeConnect(w, "frameGeometryChanged", function () {
+        _hpOnGeometryChanged(w);
+    });
+    _hpSafeConnect(w, "desktopsChanged", _hpReport);
+    _hpSafeConnect(w, "outputChanged", _hpReport);
+    _hpSafeConnect(w, "clientFullScreenSet", _hpReport);
+    _hpSafeConnect(w, "closed", function () {
+        var i = _hpConnected.indexOf(w);
+        if (i !== -1)
+            _hpConnected.splice(i, 1);
+        // Closing a maximized/fullscreen window unblocks its monitor; without
+        // this the wallpaper would stay paused until some other event fired.
+        _hpReport();
+    });
+}
+
+function _hpStart() {
+    var wins = _hpAllWindows();
+    for (var i = 0; i < wins.length; i++)
+        _hpConnectWindow(wins[i]);
+    _hpSafeConnect(workspace, "windowAdded", _hpConnectWindow);
+    _hpSafeConnect(workspace, "clientAdded", _hpConnectWindow);
+    _hpSafeConnect(workspace, "windowRemoved", function (w) {
+        var i = _hpConnected.indexOf(w);
+        if (i !== -1)
+            _hpConnected.splice(i, 1);
+        _hpReport();
+    });
+    _hpSafeConnect(workspace, "currentDesktopChanged", _hpReport);
+    _hpReport();
+}
+
+_hpStart();
+"""
+
+_KWIN_METADATA = """{
+    "KPlugin": {
+        "Id": "hidamari-prism-window-state",
+        "Name": "Hidamari Prism Window State",
+        "Description": "Reports maximized and fullscreen windows to Hidamari Prism",
+        "Icon": "preferences-system-windows",
+        "License": "GPL-3.0-or-later",
+        "Version": "1.0"
+    },
+    "X-Plasma-API": "javascript",
+    "X-Plasma-MainScript": "code/main.js"
+}
+"""
+
+
+def _kde_script_dir():
+    return os.path.join(
+        os.path.expanduser("~"),
+        ".local",
+        "share",
+        "kwin",
+        "scripts",
+        KDE_WINDOW_STATE_SCRIPT_ID,
+    )
+
+
+def _write_if_changed(path, content):
+    """Write ``content`` only when it differs from the file on disk.
+
+    KWin scripts are re-installed every time the player starts or window
+    detection is enabled. Avoid pointless disk writes (and the resulting
+    inotify wakeups) when the bundled script has not changed.
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            if f.read() == content:
+                return
+    except OSError:
+        pass
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def _install_kwin_script():
+    """Write the bundled KWin script to the host's KWin scripts directory.
+
+    KWin runs outside the Flatpak sandbox and can only read files on the host,
+    so the script must live at a host-visible path. The Flatpak manifest grants
+    write access to ``~/.local/share/kwin`` for exactly this purpose. Returns
+    the absolute path to ``main.js``.
+    """
+    script_dir = _kde_script_dir()
+    code_dir = os.path.join(script_dir, "contents", "code")
+    os.makedirs(code_dir, exist_ok=True)
+    main_path = os.path.join(code_dir, "main.js")
+    _write_if_changed(main_path, _KWIN_SCRIPT)
+    _write_if_changed(os.path.join(script_dir, "metadata.json"), _KWIN_METADATA)
+    return main_path
+
+
+def _kwin_scripting_proxy():
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return Gio.DBusProxy.new_sync(
+        bus,
+        Gio.DBusProxyFlags.NONE,
+        None,
+        "org.kde.KWin",
+        "/Scripting",
+        "org.kde.kwin.Scripting",
+        None,
+    )
+
+
+def _kwin_load_script(main_path):
+    """(Re)load and start the KWin script. Safe to call repeatedly."""
+    proxy = _kwin_scripting_proxy()
+    try:
+        proxy.call_sync(
+            "unloadScript",
+            GLib.Variant("(s)", (KDE_WINDOW_STATE_SCRIPT_ID,)),
+            0,
+            -1,
+            None,
+        )
+    except GLib.Error:
+        pass
+    proxy.call_sync(
+        "loadScript",
+        GLib.Variant("(ss)", (main_path, KDE_WINDOW_STATE_SCRIPT_ID)),
+        0,
+        -1,
+        None,
+    )
+    proxy.call_sync("start", None, 0, -1, None)
+
+
+def _kwin_unload_script():
+    try:
+        proxy = _kwin_scripting_proxy()
+        proxy.call_sync(
+            "unloadScript",
+            GLib.Variant("(s)", (KDE_WINDOW_STATE_SCRIPT_ID,)),
+            0,
+            -1,
+            None,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[Utils] couldn't unload KWin script: {e}")
+
+
+def ensure_kde_window_detection():
+    """Install/load the KWin script that reports maximized/fullscreen windows.
+
+    Returns ``(ok, message)`` like ``ensure_window_state_extension``. Unlike
+    GNOME, KWin scripts can be loaded immediately through D-Bus, so no session
+    restart is required.
+    """
+    if not is_kde():
+        return False, "KWin window detection is only supported on KDE Plasma."
+    try:
+        main_path = _install_kwin_script()
+    except OSError as e:
+        return False, f"Couldn't install the KWin script: {e}"
+    try:
+        _kwin_load_script(main_path)
+    except Exception as e:  # noqa: BLE001
+        return False, f"Couldn't load the KWin script: {e}"
+    return True, ""
+
+
+def _monitor_model_for_output(name, monitor_rects):
+    """Map a KWin output name (e.g. ``DP-2``) to a Gdk monitor model.
+
+    Gdk models sometimes append the monitor's EDID name (``DP-2-D40f-J09``), so
+    an exact match is tried first, then a unique name-with-separator prefix
+    match. Returns ``None`` when the output cannot be identified unambiguously.
+    """
+    name = str(name or "").strip().lower()
+    if not name:
+        return None
+    for model in monitor_rects:
+        if model.lower() == name:
+            return model
+    matches = []
+    for model in monitor_rects:
+        m = model.lower()
+        if m.startswith(name + "-") or name.startswith(m + "-"):
+            matches.append(model)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def busy_monitors_from_kwin(payload, monitor_rects):
+    """Translate a KWin window-state payload into busy monitor models.
+
+    The payload is ``name|x,y,w,h`` entries separated by ``;``. The output name
+    is preferred; when KWin cannot report one (or it does not match a Gdk
+    monitor) the rectangle is used. Windows that cannot be attributed make
+    every wallpaper pause, which is the safe fallback.
+    """
+    busy = set()
+    for chunk in str(payload or "").split(";"):
+        if not chunk:
+            continue
+        name, _, rect = chunk.partition("|")
+        model = _monitor_model_for_output(name, monitor_rects)
+        if model is None and rect:
+            parts = rect.split(",")
+            if len(parts) == 4:
+                try:
+                    x, y, w, h = (float(p) for p in parts)
+                except ValueError:
+                    x = y = w = h = None
+                if x is not None:
+                    model = (
+                        _best_monitor_for_rect(monitor_rects, x, y, w, h)
+                        if monitor_rects
+                        else None
+                    )
+        busy.add(model if model else WINDOW_STATE_ALL_MONITORS)
+    return busy
+
+
+def busy_monitors_from_rects(rects, monitor_rects):
+    """Map blocking-window rectangles to Gdk monitor models.
+
+    ``rects`` is an iterable of ``(x, y, w, h)`` in the compositor's logical
+    coordinate space; ``monitor_rects`` is ``{model: (x, y, w, h)}`` from
+    ``VideoPlayer._monitor_rects``. Windows that cannot be attributed to a
+    monitor make every wallpaper pause, which is the safe fallback.
+    """
+    busy = set()
+    for x, y, w, h in rects:
+        model = _best_monitor_for_rect(monitor_rects, x, y, w, h) if monitor_rects else None
+        busy.add(model if model else WINDOW_STATE_ALL_MONITORS)
+    return busy
+
+
+"""
+KDE Plasma static wallpaper helpers
+"""
+
+
+def _plasma_shell_proxy():
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    return Gio.DBusProxy.new_sync(
+        bus,
+        Gio.DBusProxyFlags.NONE,
+        None,
+        "org.kde.plasmashell",
+        "/PlasmaShell",
+        "org.kde.PlasmaShell",
+        None,
+    )
+
+
+def plasma_evaluate_script(script):
+    """Evaluate JavaScript in Plasma's shell and return its printed output."""
+    proxy = _plasma_shell_proxy()
+    result = proxy.call_sync(
+        "evaluateScript", GLib.Variant("(s)", (script,)), 0, -1, None
+    )
+    return result.unpack()[0]
+
+
+def kde_screen_indexes():
+    """Return the Plasma screen indexes that currently have a desktop."""
+    try:
+        raw = plasma_evaluate_script(
+            "const ds=desktops();let s=[];"
+            "for(let i=0;i<ds.length;i++){s.push(ds[i].screen);}"
+            'print(s.join(","));'
+        )
+    except GLib.Error as e:
+        logger.debug(f"[StaticWallpaper] kde_screen_indexes failed: {e}")
+        return []
+    indexes = []
+    for part in str(raw).split(","):
+        part = part.strip()
+        if part.isdigit():
+            indexes.append(int(part))
+    return indexes
+
+
+def kde_get_wallpapers():
+    """Snapshot the current Plasma wallpaper for every screen.
+
+    Returns ``{screen_index: {"Image": path, "FillMode": value}}``. Only the
+    ``org.kde.image`` plugin is supported (the default for picture wallpapers).
+    """
+    originals = {}
+    proxy = _plasma_shell_proxy()
+    for index in kde_screen_indexes():
+        try:
+            result = proxy.call_sync(
+                "wallpaper", GLib.Variant("(u)", (index,)), 0, -1, None
+            )
+            params = result.unpack()[0]
+        except GLib.Error as e:
+            logger.debug(f"[StaticWallpaper] couldn't read wallpaper {index}: {e}")
+            continue
+        originals[index] = {
+            "Image": params.get("Image", ""),
+            "FillMode": params.get("FillMode", 2),
+            "wallpaperPlugin": params.get("wallpaperPlugin", "org.kde.image"),
+        }
+    return originals
+
+
+def kde_set_wallpaper(image_path, screens=None):
+    """Set the given image as the Plasma wallpaper on all (or selected) screens."""
+    path = json.dumps(str(image_path))
+    screens_js = json.dumps(list(screens)) if screens is not None else "null"
+    plasma_evaluate_script(
+        "const ds=desktops();"
+        f"const screens={screens_js};"
+        "for(let i=0;i<ds.length;i++){"
+        "if(screens!==null && screens.indexOf(ds[i].screen)===-1) continue;"
+        'ds[i].wallpaperPlugin="org.kde.image";'
+        'ds[i].currentConfigGroup=["Wallpaper","org.kde.image","General"];'
+        f"ds[i].writeConfig(\"Image\",{path});"
+        "}"
+    )
+
+
+def _kde_wallpaper_is_generated(params):
+    """True when the captured wallpaper is a frame this app generated."""
+    image = str(params.get("Image") or "")
+    if not image:
+        return False
+    return os.path.dirname(os.path.realpath(image)) == os.path.realpath(
+        CONFIG_DIR
+    ) and os.path.basename(image).startswith("static-")
+
+
+def kde_capture_original_wallpapers():
+    """Snapshot the user's Plasma wallpapers, surviving a previous crash.
+
+    The first capture is saved to disk. If the app is restarted while one of
+    its generated ``static-*.png`` frames is still the active wallpaper, the
+    saved snapshot is reused instead of treating that frame as the original.
+    """
+    current = kde_get_wallpapers()
+    if not current:
+        return current
+    if any(_kde_wallpaper_is_generated(p) for p in current.values()):
+        try:
+            with open(KDE_WALLPAPER_SNAPSHOT_PATH, encoding="utf-8") as f:
+                saved = json.load(f)
+            snapshot = {int(k): v for k, v in saved.items()}
+            if snapshot:
+                logger.info("[StaticWallpaper] reusing saved original wallpapers")
+                return snapshot
+        except (OSError, ValueError, TypeError) as e:
+            logger.debug(f"[StaticWallpaper] no saved wallpaper snapshot: {e}")
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(KDE_WALLPAPER_SNAPSHOT_PATH, "w", encoding="utf-8") as f:
+            json.dump({str(k): v for k, v in current.items()}, f)
+    except OSError as e:
+        logger.debug(f"[StaticWallpaper] couldn't save wallpaper snapshot: {e}")
+    return current
+
+
+def kde_restore_wallpaper_snapshot():
+    """Restore the saved Plasma wallpapers, if a static frame is still active.
+
+    The server calls this while quitting: the player is terminated with
+    SIGTERM (deliberately, see ``Hidamari_PrismServer.quit``), so its normal
+    ``set_original_wallpaper`` shutdown path may never run. Returns True when a
+    snapshot existed and was restored.
+    """
+    try:
+        with open(KDE_WALLPAPER_SNAPSHOT_PATH, encoding="utf-8") as f:
+            saved = json.load(f)
+        snapshot = {int(k): v for k, v in saved.items()}
+    except (OSError, ValueError, TypeError) as e:
+        logger.debug(f"[StaticWallpaper] no wallpaper snapshot to restore: {e}")
+        return False
+    if not snapshot:
+        return False
+    logger.info("[StaticWallpaper] restoring original wallpapers on quit")
+    kde_restore_wallpapers(snapshot)
+    return True
+
+
+def kde_restore_wallpapers(originals):
+    """Restore wallpapers captured by :func:`kde_get_wallpapers`.
+
+    Screens that used a different wallpaper plugin (e.g. slideshow) only get
+    their plugin restored; their own configuration is left untouched.
+    """
+    for index, params in originals.items():
+        image = json.dumps(str(params.get("Image", "")))
+        plugin_name = params.get("wallpaperPlugin") or "org.kde.image"
+        plugin = json.dumps(plugin_name)
+        if plugin_name == "org.kde.image":
+            body = (
+                'ds[i].currentConfigGroup=["Wallpaper",plugin,"General"];'
+                'ds[i].writeConfig("Image",image);'
+            )
+        else:
+            body = ""
+        plasma_evaluate_script(
+            "const ds=desktops();"
+            f"const screen={int(index)};"
+            f"const plugin={plugin};"
+            f"const image={image};"
+            "for(let i=0;i<ds.length;i++){"
+            "if(ds[i].screen!==screen) continue;"
+            "ds[i].wallpaperPlugin=plugin;"
+            f"{body}"
+            "}"
+        )
+    try:
+        os.remove(KDE_WALLPAPER_SNAPSHOT_PATH)
+    except OSError:
+        pass
+
+
 class WaylandWindowHandler:
     """Window-state handler for GNOME Wayland.
 
@@ -645,6 +1276,69 @@ class WaylandWindowHandler:
         if self._timer_id is not None:
             GLib.source_remove(self._timer_id)
             self._timer_id = None
+
+
+class KWinWindowHandler:
+    """Window-state handler for KDE Plasma Wayland.
+
+    KWin's scripting API can inspect every window, so the bundled KWin script
+    pushes each maximized/fullscreen window's output name and geometry to the
+    player over D-Bus whenever the window layout changes. This handler
+    installs/loads that script and translates the pushed entries into monitor
+    models.
+    """
+
+    def __init__(self, on_window_state_changed: callable, get_monitor_rects=None):
+        self.on_window_state_changed = on_window_state_changed
+        self.get_monitor_rects = get_monitor_rects
+        self._prev = None
+        self._prev_payload = None
+        main_path = _install_kwin_script()
+        self._main_path = main_path
+        _kwin_load_script(main_path)
+        logger.info("[KWinWindowHandler] KWin window-state script loaded")
+
+    def refresh(self):
+        """Reload the script so it reports the current window state again.
+
+        The handler is built before the player owns its D-Bus name, so the
+        script's first report can race name acquisition and be lost. Reloading
+        once after publishing replays whatever is already on screen (e.g. a
+        maximized window restored at login).
+        """
+        try:
+            _kwin_load_script(self._main_path)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[KWinWindowHandler] refresh failed: {e}")
+
+    def needs_refresh(self):
+        """True when the script has not delivered any state yet."""
+        return self._prev_payload is None
+
+    def handle_payload(self, payload: str):
+        """Handle a ``report_window_state`` payload from the KWin script."""
+        # The script already suppresses duplicates, but a player restart or a
+        # script reload can replay the current state. Skip the monitor lookup
+        # and the state comparison for an identical payload.
+        if payload == self._prev_payload:
+            return
+        self._prev_payload = payload
+        rects_ = self.get_monitor_rects() if self.get_monitor_rects else {}
+        state = {"busy_monitors": busy_monitors_from_kwin(payload, rects_)}
+        if state != self._prev:
+            self._prev = state
+            self._emit(state)
+
+    def _emit(self, state):
+        try:
+            self.on_window_state_changed(state)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[KWinWindowHandler] {e}")
+
+    def cleanup(self):
+        _kwin_unload_script()
+        self._prev = None
+        self._prev_payload = None
 
 
 class ConfigUtil:

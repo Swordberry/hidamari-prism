@@ -112,7 +112,7 @@ All contributors to Hidamari https://github.com/jeffshee/hidamari/graphs/contrib
             <property name="visible">True</property>
             <property name="can-focus">True</property>
             <property name="receives-default">True</property>
-            <property name="tooltip-text" translatable="yes">Video frame can be applied as system wallpaper, look great in GNOME</property>
+            <property name="tooltip-text" translatable="yes">Apply the video frame as the system wallpaper (GNOME and KDE Plasma)</property>
             <property name="action-name">app.static_wallpaper</property>
             <property name="text" translatable="yes">Apply static wallpaper</property>
           </object>
@@ -431,8 +431,8 @@ All contributors to Hidamari https://github.com/jeffshee/hidamari/graphs/contrib
   </object>
   <object class="GtkApplicationWindow" id="ApplicationWindow">
     <property name="can-focus">False</property>
-    <property name="default-width">1024</property>
-    <property name="default-height">576</property>
+    <property name="default-width">1100</property>
+    <property name="default-height">700</property>
     <property name="icon-name">io.github.swordberry.Hidamari_Prism</property>
     <child>
       <object class="GtkStack" id="stack1">
@@ -664,8 +664,9 @@ Organize your wallpapers into playlists</property>
                   <object class="GtkComboBox" id="PlaylistCombo">
                     <property name="visible">True</property>
                     <property name="can-focus">False</property>
-                    <property name="width-request">200</property>
-                    <property name="popup-fixed-width">True</property>
+                    <property name="hexpand">True</property>
+                    <property name="width-request">320</property>
+                    <property name="popup-fixed-width">False</property>
                     <child>
                       <object class="GtkCellRendererText">
                         <property name="ellipsize">end</property>

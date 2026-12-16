@@ -12,7 +12,7 @@ from gi.repository import Gdk, Gio, Gtk
 from pydbus import SessionBus
 
 from hidamari_prism.commons import DBUS_NAME_PLAYER, LOGGER_NAME, PROJECT
-from hidamari_prism.utils import gnome_desktop_icon_workaround
+from hidamari_prism.utils import gnome_desktop_icon_workaround, is_kde
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -94,7 +94,17 @@ class BasePlayer(Gtk.Application):
         for monitor in self.windows:
             if not self.windows[monitor]:
                 window = self.new_window(monitor)
-                window.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+                # GNOME: desktop-type window, unchanged.
+                # KDE: a normal undecorated keep-below window. Desktop-type
+                # windows share Plasma's wallpaper layer and end up behind the
+                # still, so the live video never shows until Start.
+                if is_kde():
+                    window.set_type_hint(Gdk.WindowTypeHint.NORMAL)
+                    window.set_decorated(False)
+                else:
+                    window.set_type_hint(Gdk.WindowTypeHint.DESKTOP)
+                window.set_skip_taskbar_hint(True)
+                window.set_skip_pager_hint(True)
                 rect = monitor.get_geometry()
                 x, y, width, height = rect.x, rect.y, rect.width, rect.height
                 window.set_size_request(width, height)
@@ -104,7 +114,11 @@ class BasePlayer(Gtk.Application):
                 # already-shown full-screen desktop window forces the compositor
                 # to relayer/recomposite and makes the taskbar/top bar flicker,
                 # especially when monitors are added/removed on the fly.
+                if is_kde():
+                    self._stack_kde_live_window(window)
                 self.windows[monitor].present()
+                if is_kde():
+                    self._stack_kde_live_window(window)
         # Workaround for DING extension
         gnome_desktop_icon_workaround()
 
@@ -153,6 +167,22 @@ class BasePlayer(Gtk.Application):
     def start_playback(self):
         pass
 
+
+    def _stack_kde_live_window(self, window):
+        """Place a live wallpaper above Plasma's still and below normal windows.
+
+        ``lower()`` pushes the window under the Plasma wallpaper. Keep-below
+        without lowering is the layer that sits on top of the desktop still.
+        """
+        try:
+            window.set_decorated(False)
+            window.set_keep_below(True)
+            window.stick()
+            window.set_skip_taskbar_hint(True)
+            window.set_skip_pager_hint(True)
+        except Exception:
+            pass
+
     def stop_wallpaper(self):
         """Hide every wallpaper window so the OS wallpaper shows through.
 
@@ -176,6 +206,8 @@ class BasePlayer(Gtk.Application):
             window.set_size_request(rect.width, rect.height)
             window.move(rect.x, rect.y)
             window.present()
+            if is_kde():
+                self._stack_kde_live_window(window)
 
     def ensure_wallpaper_visible(self):
         """Re-present hidden wallpaper windows if the wallpaper was stopped.
@@ -185,6 +217,18 @@ class BasePlayer(Gtk.Application):
         """
         if not self._wallpaper_visible:
             self.start_wallpaper()
+        elif is_kde():
+            # Login can map the desktop window before KWin finishes layering.
+            # Re-assert the desktop layer so the live wallpaper is visible
+            # without a manual Start.
+            for window in self.windows.values():
+                if window is None:
+                    continue
+                try:
+                    window.present()
+                    self._stack_kde_live_window(window)
+                except Exception:
+                    pass
 
     def quit_player(self):
         self.quit()

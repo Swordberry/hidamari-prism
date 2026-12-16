@@ -1,5 +1,6 @@
 import ctypes
 import glob
+import hashlib
 import logging
 import os
 import pathlib
@@ -7,7 +8,7 @@ import random
 import subprocess
 import sys
 import time
-from threading import Timer, Thread
+from threading import Thread, Timer
 
 import gi
 
@@ -20,16 +21,12 @@ from pydbus import SessionBus
 
 from hidamari_prism.commons import (
     CONFIG_DIR,
-    DBUS_NAME_PLAYER,
-    DBUS_NAME_SERVER,
+    CONFIG_KEY_BLUR_RADIUS,
     CONFIG_KEY_DATA_SOURCE,
     CONFIG_KEY_FADE_DURATION_SEC,
     CONFIG_KEY_FADE_INTERVAL,
     CONFIG_KEY_HARDWARE_ACCEL,
     CONFIG_KEY_HARDWARE_ACCEL_AUTOFALLBACK,
-    HARDWARE_ACCEL_AUTO,
-    HARDWARE_ACCEL_ON,
-    HARDWARE_ACCEL_OFF,
     CONFIG_KEY_MODE,
     CONFIG_KEY_MUTE,
     CONFIG_KEY_MUTE_WHEN_MAXIMIZED,
@@ -42,6 +39,11 @@ from hidamari_prism.commons import (
     CONFIG_KEY_SHUFFLE_INTERVAL,
     CONFIG_KEY_STATIC_WALLPAPER,
     CONFIG_KEY_VOLUME,
+    DBUS_NAME_PLAYER,
+    DBUS_NAME_SERVER,
+    HARDWARE_ACCEL_AUTO,
+    HARDWARE_ACCEL_OFF,
+    HARDWARE_ACCEL_ON,
     LOGGER_NAME,
     MODE_STREAM,
     MODE_VIDEO,
@@ -52,12 +54,17 @@ from hidamari_prism.utils import (
     WINDOW_STATE_ALL_MONITORS,
     ActiveHandler,
     ConfigUtil,
+    KWinWindowHandler,
     WaylandWindowHandler,
     WindowHandler,
     is_flatpak,
     is_gnome,
+    is_kde,
     is_static_image,
     is_wayland,
+    kde_capture_original_wallpapers,
+    kde_restore_wallpapers,
+    kde_set_wallpaper,
 )
 from hidamari_prism.yt_utils import get_best_audio, get_formats, get_optimal_video
 
@@ -166,8 +173,12 @@ if is_wayland():
         # Shell extension mirrors the maximized/fullscreen state to a file that
         # WaylandWindowHandler watches.
         WindowHandler = WaylandWindowHandler
+    elif is_kde():
+        # KWin lets scripts inspect every window; a bundled KWin script pushes
+        # each blocked window's output and geometry to the player over D-Bus.
+        WindowHandler = KWinWindowHandler
     else:
-        # KDE/Sway/other Wayland: no supported window-state source, keep a
+        # Sway/other Wayland: no supported window-state source, keep a
         # no-op so window-state toggles remain harmless there.
         class WindowHandler:  # noqa: F811
             def __init__(self, _: callable, get_monitor_rects=None):
@@ -456,6 +467,9 @@ class VideoPlayer(BasePlayer):
         <method name='start_playback'/>
         <method name='stop_wallpaper'/>
         <method name='start_wallpaper'/>
+        <method name='report_window_state'>
+            <arg type='s' name='payload' direction='in'/>
+        </method>
         <method name='quit_player'/>
     </interface>
     </node>
@@ -495,10 +509,12 @@ class VideoPlayer(BasePlayer):
         self.window_handler = None
         self.reload_config()
 
-        # Static wallpaper (currently for GNOME only)
+        # Static wallpaper originals (GNOME: gsettings URIs; KDE: per-screen
+        # image paths captured through Plasma's scripting interface).
+        self.original_wallpaper_uri = None
+        self.original_wallpaper_uri_dark = None
+        self.kde_original_wallpapers = {}
         if is_gnome():
-            self.original_wallpaper_uri = None
-            self.original_wallpaper_uri_dark = None
             if is_flatpak():
                 try:
                     self.original_wallpaper_uri = subprocess.check_output(
@@ -517,6 +533,14 @@ class VideoPlayer(BasePlayer):
                 gso = Gio.Settings.new("org.gnome.desktop.background")
                 self.original_wallpaper_uri = gso.get_string("picture-uri")
                 self.original_wallpaper_uri_dark = gso.get_string("picture-uri-dark")
+        elif is_kde() and self.config.get(CONFIG_KEY_STATIC_WALLPAPER):
+            # Only needed when a still may actually be applied. Capturing reads
+            # every screen's Plasma config over D-Bus; skip it entirely when
+            # static wallpaper is off.
+            try:
+                self.kde_original_wallpapers = kde_capture_original_wallpapers()
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[StaticWallpaper] couldn't capture KDE wallpaper: {e}")
 
     def new_window(self, gdk_monitor):
         rect = gdk_monitor.get_geometry()
@@ -547,6 +571,48 @@ class VideoPlayer(BasePlayer):
         self.data_source = self.config[CONFIG_KEY_DATA_SOURCE]
         self._start_hw_watchdog()
 
+    def stop_wallpaper(self):
+        super().stop_wallpaper()
+        # With the live window hidden, the Plasma still is what the desktop shows.
+        if is_kde() and self.config.get(CONFIG_KEY_STATIC_WALLPAPER) and self.mode == MODE_VIDEO:
+            try:
+                self.set_static_wallpaper()
+            except Exception as e:
+                logger.warning(f"[StaticWallpaper] stop apply failed: {e}")
+
+    def start_wallpaper(self):
+        super().start_wallpaper()
+        # The still stays as the Plasma background behind the live window.
+        if is_kde() and self.config.get(CONFIG_KEY_STATIC_WALLPAPER) and self.mode == MODE_VIDEO:
+            try:
+                self.set_static_wallpaper()
+            except Exception as e:
+                logger.warning(f"[StaticWallpaper] start apply failed: {e}")
+            self._restack_live_over_static()
+
+    def _restack_live_over_static(self):
+        """Plasma applies the still asynchronously and can cover the video.
+        Re-present the live window above that still a few times."""
+        def _raise():
+            if not self._wallpaper_visible:
+                return False
+            for window in self.windows.values():
+                if window is None:
+                    continue
+                try:
+                    window.present()
+                    window.set_keep_below(True)
+                    window.stick()
+                except Exception:
+                    pass
+            return False
+        try:
+            GLib.idle_add(_raise)
+            GLib.timeout_add(500, _raise)
+            GLib.timeout_add(1500, _raise)
+        except Exception:
+            pass
+
     def _start_hw_watchdog(self):
         """Begin polling for hardware-decode failures while in "auto" mode and
         hardware decoding is currently active."""
@@ -556,7 +622,8 @@ class VideoPlayer(BasePlayer):
             return
         if self._hw_check_id is not None:
             return
-        self._hw_check_id = GLib.timeout_add_seconds(2, self._check_hw_decode_health)
+        # Start later and poll less often to reduce idle wakeups on KDE.
+        self._hw_check_id = GLib.timeout_add_seconds(10, self._check_hw_decode_health)
         logger.debug("[HwWatch] watchdog polling started")
 
     def _check_hw_decode_health(self):
@@ -579,6 +646,21 @@ class VideoPlayer(BasePlayer):
             return GLib.SOURCE_REMOVE
         return GLib.SOURCE_CONTINUE
 
+    def _preserve_gui_owned_config(self):
+        """Keep playlists/shuffle from disk when the player persists its own state.
+
+        The GUI and player run in different processes and both save the full
+        config. Without this, a player-side save (shuffle tick, monitor
+        add/remove, hw fallback) can overwrite playlist edits made in the GUI.
+        """
+        try:
+            latest = ConfigUtil().load()
+            for key in (CONFIG_KEY_PLAYLISTS, CONFIG_KEY_SHUFFLE):
+                if key in latest:
+                    self.config[key] = latest[key]
+        except Exception as e:
+            logger.debug(f"[Player] could not preserve GUI-owned config: {e}")
+
     def _fallback_to_software_decode(self):
         """Mark the current GPU as unstable ("auto" mode only) and ask the
         server to re-create the player process with software decoding.
@@ -593,6 +675,7 @@ class VideoPlayer(BasePlayer):
         try:
             self.config = ConfigUtil().load()
             self.config[CONFIG_KEY_HARDWARE_ACCEL_AUTOFALLBACK] = True
+            self._preserve_gui_owned_config()
             ConfigUtil().save(self.config)
             logger.info("[HwWatch] set autofallback; respawning in software mode")
         except Exception as e:  # noqa: BLE001
@@ -643,6 +726,7 @@ class VideoPlayer(BasePlayer):
         else:
             picked = ds.get("Default") or ""
         ds[model] = picked
+        self._preserve_gui_owned_config()
         ConfigUtil().save(self.config)
 
     def _on_monitor_removed(self, _, gdk_monitor, *args):
@@ -663,6 +747,7 @@ class VideoPlayer(BasePlayer):
             if isinstance(ds, dict):
                 if removed_name in ds:
                     del ds[removed_name]
+                    self._preserve_gui_owned_config()
                     ConfigUtil().save(self.config)
         except Exception as e:  # noqa: BLE001
             logger.error(f"[Player] error cleaning up data_source: {e}")
@@ -692,9 +777,8 @@ class VideoPlayer(BasePlayer):
             # Re-check that this monitor is really still gone before we stop
             # anything, and that the window object hasn't already been detorn.
             try:
-                display = Gdk.Display.get_default()
                 still_present = any(
-                    m.get_model() == removed_name for m in display.get_monitors()
+                    m.get_model() == removed_name for m in self._gdk_monitors()
                 )
             except Exception:  # noqa: BLE001
                 still_present = False
@@ -733,11 +817,7 @@ class VideoPlayer(BasePlayer):
         # monitor-removed. A window whose monitor is already gone must be skipped:
         # touching its VLC surface (stretch_fit/aspect ratio) on a dead X window
         # under XWayland hangs the compositor/renderer.
-        display = Gdk.Display.get_default()
-        try:
-            current = set(display.get_monitors())
-        except Exception:  # noqa: BLE001
-            current = None
+        current = set(self._gdk_monitors()) or None
         for monitor, window in self.windows.items():
             if window is None:
                 continue
@@ -782,13 +862,29 @@ class VideoPlayer(BasePlayer):
             return True
         return model in self._busy_monitors
 
-    def _monitor_rects(self):
-        """Return {monitor model: (x, y, w, h)} for every active monitor, used
-        by the X11 WindowHandler to attribute blocking windows to a monitor."""
-        rects = {}
+    @staticmethod
+    def _gdk_monitors():
+        """Return the current Gdk monitors.
+
+        ``Gdk.Display.get_monitors()`` is not exposed by every PyGObject/GDK
+        build (notably in the Flatpak runtime, where the player uses XWayland),
+        so enumerate with the stable ``get_n_monitors``/``get_monitor`` pair.
+        """
         try:
             display = Gdk.Display.get_default()
-            for monitor in display.get_monitors():
+            if display is None:
+                return []
+            return [display.get_monitor(i) for i in range(display.get_n_monitors())]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _monitor_rects(self):
+        """Return {monitor model: (x, y, w, h)} for every active monitor, used
+        by the window-state handlers to attribute blocking windows to a
+        monitor."""
+        rects = {}
+        try:
+            for monitor in self._gdk_monitors():
                 geo = monitor.get_geometry()
                 rects[monitor.get_model()] = (geo.x, geo.y, geo.width, geo.height)
         except Exception:  # noqa: BLE001
@@ -831,22 +927,39 @@ class VideoPlayer(BasePlayer):
         logger.info(f"[Player] busy monitors: {sorted(self._busy_monitors)}")
         self._apply_window_state()
 
+    def report_window_state(self, payload):
+        """Called by the bundled KWin script with ``name|x,y,w,h;...`` entries.
+
+        The script pushes on every relevant KWin event, so no polling is
+        needed on KDE Wayland.
+        """
+        if isinstance(self.window_handler, KWinWindowHandler):
+            self.window_handler.handle_payload(payload)
+
     def _ensure_window_handler(self):
         """Create the window-state handler when it is needed and not running
         yet. On X11 it is the Wnck-based WindowHandler; on GNOME Wayland it is
-        the bundled-shell-extension file watcher; on other Waylands it stays a
-        no-op placeholder. On GNOME Wayland only create it once a wallpaper is
-        actually configured to react to window state."""
+        the bundled-shell-extension file watcher; on KDE Wayland it is the
+        bundled KWin script. On other Waylands it stays a no-op placeholder.
+        On GNOME/KDE Wayland only create it once a wallpaper is actually
+        configured to react to window state."""
         if self.window_handler:
             return
-        if is_wayland() and is_gnome() and not (
+        if is_wayland() and (is_gnome() or is_kde()) and not (
             self.config.get(CONFIG_KEY_PAUSE_WHEN_MAXIMIZED, False)
             or self.config.get(CONFIG_KEY_MUTE_WHEN_MAXIMIZED, False)
         ):
             return
-        self.window_handler = WindowHandler(
-            self._on_window_state_changed, get_monitor_rects=self._monitor_rects
-        )
+        try:
+            self.window_handler = WindowHandler(
+                self._on_window_state_changed, get_monitor_rects=self._monitor_rects
+            )
+        except Exception as e:  # noqa: BLE001
+            # A missing/broken compositor helper must never take the wallpaper
+            # down; the toggles simply have no effect until it can be loaded.
+            logger.error(f"[Player] couldn't start window-state handler: {e}")
+            self.window_handler = None
+            return
         logger.info(f"[Player] window handler: {type(self.window_handler).__name__}")
 
     @property
@@ -947,11 +1060,16 @@ class VideoPlayer(BasePlayer):
         self._ensure_window_handler()
 
         if self.config[CONFIG_KEY_STATIC_WALLPAPER] and self.mode == MODE_VIDEO:
+            # Still is the backdrop. On KDE the live window is stacked above it.
             self.set_static_wallpaper()
+            if is_kde() and self._wallpaper_visible:
+                self._restack_live_over_static()
         else:
             self.set_original_wallpaper()
 
         self._setup_shuffle()
+        if is_kde() and self._wallpaper_visible:
+            self.ensure_wallpaper_visible()
 
     @property
     def volume(self):
@@ -1051,6 +1169,7 @@ class VideoPlayer(BasePlayer):
         else:
             data_source = video_path
         self.config[CONFIG_KEY_DATA_SOURCE] = data_source
+        self._preserve_gui_owned_config()
         ConfigUtil().save(self.config)
         logger.info(f"[Player] set_media_on_all: {video_path}")
         self.data_source = self.config[CONFIG_KEY_DATA_SOURCE]
@@ -1073,11 +1192,72 @@ class VideoPlayer(BasePlayer):
                 window.set_position(self.windows[primary_monitor].get_position())
                 window.play() if self.windows[primary_monitor].is_playing() else window.pause()
 
-    def set_static_wallpaper(self):
-        # Currently for GNOME only
-        if not is_gnome():
+    # How many generated stills to keep on disk. Each is a full-resolution
+    # frame (roughly 0.1-1 MB); keeping a few lets recently used wallpapers and
+    # app restarts reuse a frame without running ffmpeg/Pillow again, while
+    # keeping disk use bounded.
+    STATIC_WALLPAPER_CACHE_SIZE = 8
+
+    def _static_wallpaper_path(self, source):
+        """Return the deterministic cache path for ``source``'s still.
+
+        The hash covers the source path, its size/mtime and the blur radius, so
+        an edited file or a different blur setting produces a new frame instead
+        of silently reusing a stale one.
+        """
+        try:
+            st = os.stat(source)
+            stamp = f"{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            stamp = "0:0"
+        blur = int(self.config.get(CONFIG_KEY_BLUR_RADIUS, 0) or 0)
+        key = hashlib.sha256(
+            f"{os.path.realpath(source)}|{stamp}|{blur}".encode("utf-8")
+        ).hexdigest()[:16]
+        return os.path.join(CONFIG_DIR, f"static-{key}.png")
+
+    @classmethod
+    def _prune_static_wallpapers(cls, keep_path):
+        """Drop stale generated stills, keeping the current one and a small
+        cache of recent frames.
+
+        The old code only purged these when static wallpaper was turned off,
+        so a user who left the feature on accumulated a new full-size PNG on
+        every playlist rotation (hundreds of files over time).
+        """
+
+        def _mtime(path):
+            try:
+                return os.path.getmtime(path)
+            except OSError:
+                return 0
+
+        try:
+            files = glob.glob(os.path.join(CONFIG_DIR, "static-*.png"))
+            files.sort(key=_mtime, reverse=True)
+        except OSError:
             return
-        source = self.data_source["Default"]
+        keep = {
+            os.path.realpath(path)
+            for path in files[: cls.STATIC_WALLPAPER_CACHE_SIZE]
+        }
+        if keep_path:
+            keep.add(os.path.realpath(keep_path))
+        for path in files:
+            if os.path.realpath(path) in keep:
+                continue
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def _render_static_wallpaper(self, source, static_wallpaper_path):
+        """Extract and blur one frame into ``static_wallpaper_path``.
+
+        Renders to temporary files and atomically renames the finished image so
+        an interrupted run can never leave a truncated PNG that a later launch
+        would mistake for a valid cache entry.
+        """
         # For a static image there is nothing to seek -- just use the whole
         # frame. Only videos need the golden-ratio frame extraction.
         if is_static_image(source):
@@ -1100,111 +1280,176 @@ class VideoPlayer(BasePlayer):
                         shell=False,
                     )
                 )
-            except subprocess.CalledProcessError:
+            except (subprocess.CalledProcessError, ValueError):
                 duration = 0
             # Find the golden ratio
             ss = time.strftime("%H:%M:%S", time.gmtime(duration / 3.14))
-        # Extract the frame
-        static_wallpaper_path = os.path.join(
-            CONFIG_DIR, f"static-{random.randint(0, 999999):06d}.png"
-        )
-        ret = subprocess.run(
-            [
-                "ffmpeg",
-                "-y",
-                "-ss",
-                ss,
-                "-i",
-                self.data_source["Default"],
-                "-vframes",
-                "1",
-                static_wallpaper_path,
-            ],
-            shell=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-        )
-        if ret.returncode == 0 and os.path.isfile(static_wallpaper_path):
-            blur_wallpaper = Image.open(static_wallpaper_path)
-            blur_wallpaper = blur_wallpaper.filter(
-                ImageFilter.GaussianBlur(self.config["static_wallpaper_blur_radius"])
-            )
-            blur_wallpaper.save(static_wallpaper_path)
-            static_wallpaper_uri = pathlib.Path(static_wallpaper_path).resolve().as_uri()
-            if is_flatpak():
-                try:
-                    subprocess.run(
-                        [
-                            "flatpak-spawn",
-                            "--host",
-                            "gsettings",
-                            "set",
-                            "org.gnome.desktop.background",
-                            "picture-uri",
-                            static_wallpaper_uri,
-                        ],
-                        shell=False,
-                    )
-                    subprocess.run(
-                        [
-                            "flatpak-spawn",
-                            "--host",
-                            "gsettings",
-                            "set",
-                            "org.gnome.desktop.background",
-                            "picture-uri-dark",
-                            static_wallpaper_uri,
-                        ],
-                        shell=False,
-                    )
-                except subprocess.CalledProcessError as e:
-                    logger.error(f"[StaticWallpaper] {e}")
-            else:
-                gso = Gio.Settings.new("org.gnome.desktop.background")
-                gso.set_string("picture-uri", static_wallpaper_uri)
-                gso.set_string("picture-uri-dark", static_wallpaper_uri)
 
-    def set_original_wallpaper(self):
-        # Currently for GNOME only
-        if not is_gnome():
+        # Keep the temporary files hidden and give them a .png suffix: ffmpeg
+        # picks the output format from the extension, and the leading dot keeps
+        # them out of the static-*.png cache glob if a run is interrupted.
+        base = os.path.basename(static_wallpaper_path)
+        extract_tmp = os.path.join(CONFIG_DIR, f".{base}.extract.png")
+        blur_tmp = os.path.join(CONFIG_DIR, f".{base}.blur.png")
+        try:
+            ret = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-ss",
+                    ss,
+                    "-i",
+                    source,
+                    "-vframes",
+                    "1",
+                    extract_tmp,
+                ],
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.STDOUT,
+            )
+            if ret.returncode != 0 or not os.path.isfile(extract_tmp):
+                logger.error(
+                    f"[StaticWallpaper] ffmpeg exited {ret.returncode} for {source}"
+                )
+                return False
+            with Image.open(extract_tmp) as blur_wallpaper:
+                blur_wallpaper = blur_wallpaper.filter(
+                    ImageFilter.GaussianBlur(self.config[CONFIG_KEY_BLUR_RADIUS])
+                )
+                blur_wallpaper.save(blur_tmp, format="PNG")
+            os.replace(blur_tmp, static_wallpaper_path)
+            return True
+        finally:
+            for path in (extract_tmp, blur_tmp):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+
+    def set_static_wallpaper(self):
+        # Supported on GNOME and KDE Plasma.
+        if not (is_gnome() or is_kde()):
             return
-        if is_flatpak():
+        source = self.data_source["Default"]
+        static_wallpaper_path = self._static_wallpaper_path(source)
+        try:
+            cached = os.path.getsize(static_wallpaper_path) > 0
+        except OSError:
+            cached = False
+        if cached:
+            logger.info(
+                f"[StaticWallpaper] reusing cached frame "
+                f"{os.path.basename(static_wallpaper_path)}"
+            )
+        elif not self._render_static_wallpaper(source, static_wallpaper_path):
+            # _render_static_wallpaper already logged the ffmpeg failure.
+            return
+
+        static_wallpaper_uri = pathlib.Path(static_wallpaper_path).resolve().as_uri()
+        applied = False
+        if is_kde():
             try:
-                if self.original_wallpaper_uri is not None:
-                    subprocess.run(
-                        [
-                            "flatpak-spawn",
-                            "--host",
-                            "gsettings",
-                            "set",
-                            "org.gnome.desktop.background",
-                            "picture-uri",
-                            self.original_wallpaper_uri,
-                        ],
-                        shell=False,
-                    )
-                if self.original_wallpaper_uri_dark is not None:
-                    subprocess.run(
-                        [
-                            "flatpak-spawn",
-                            "--host",
-                            "gsettings",
-                            "set",
-                            "org.gnome.desktop.background",
-                            "picture-uri-dark",
-                            self.original_wallpaper_uri,
-                        ],
-                        shell=False,
-                    )
+                # Capture the user's wallpaper once per static session. The
+                # old code re-read every screen on each rotation even though
+                # the original cannot change while our frame is active.
+                if not self.kde_original_wallpapers:
+                    self.kde_original_wallpapers = kde_capture_original_wallpapers()
+                kde_set_wallpaper(static_wallpaper_path)
+                applied = True
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[StaticWallpaper] KDE set failed: {e}")
+        elif is_flatpak():
+            try:
+                subprocess.run(
+                    [
+                        "flatpak-spawn",
+                        "--host",
+                        "gsettings",
+                        "set",
+                        "org.gnome.desktop.background",
+                        "picture-uri",
+                        static_wallpaper_uri,
+                    ],
+                    shell=False,
+                )
+                subprocess.run(
+                    [
+                        "flatpak-spawn",
+                        "--host",
+                        "gsettings",
+                        "set",
+                        "org.gnome.desktop.background",
+                        "picture-uri-dark",
+                        static_wallpaper_uri,
+                    ],
+                    shell=False,
+                )
+                applied = True
             except subprocess.CalledProcessError as e:
                 logger.error(f"[StaticWallpaper] {e}")
         else:
             gso = Gio.Settings.new("org.gnome.desktop.background")
-            gso.set_string("picture-uri", self.original_wallpaper_uri)
-            gso.set_string("picture-uri-dark", self.original_wallpaper_uri_dark)
-        # Purge the generated static wallpaper (and leftover if any)
-        for f in glob.glob(os.path.join(CONFIG_DIR, "static-*.png")):
-            os.remove(f)
+            gso.set_string("picture-uri", static_wallpaper_uri)
+            gso.set_string("picture-uri-dark", static_wallpaper_uri)
+            applied = True
+
+        if applied:
+            self._prune_static_wallpapers(static_wallpaper_path)
+
+    def set_original_wallpaper(self):
+        # Supported on GNOME and KDE Plasma.
+        if is_kde():
+            if self.kde_original_wallpapers:
+                try:
+                    kde_restore_wallpapers(self.kde_original_wallpapers)
+                    # Forget the old snapshot: if the user picks a new
+                    # wallpaper while static mode is off, the next enablement
+                    # must capture that one rather than restoring a stale one.
+                    self.kde_original_wallpapers = {}
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[StaticWallpaper] KDE restore failed: {e}")
+        elif is_gnome():
+            if is_flatpak():
+                try:
+                    if self.original_wallpaper_uri is not None:
+                        subprocess.run(
+                            [
+                                "flatpak-spawn",
+                                "--host",
+                                "gsettings",
+                                "set",
+                                "org.gnome.desktop.background",
+                                "picture-uri",
+                                self.original_wallpaper_uri,
+                            ],
+                            shell=False,
+                        )
+                    if self.original_wallpaper_uri_dark is not None:
+                        subprocess.run(
+                            [
+                                "flatpak-spawn",
+                                "--host",
+                                "gsettings",
+                                "set",
+                                "org.gnome.desktop.background",
+                                "picture-uri-dark",
+                                self.original_wallpaper_uri,
+                            ],
+                            shell=False,
+                        )
+                except subprocess.CalledProcessError as e:
+                    logger.error(f"[StaticWallpaper] {e}")
+            else:
+                gso = Gio.Settings.new("org.gnome.desktop.background")
+                gso.set_string("picture-uri", self.original_wallpaper_uri)
+                gso.set_string("picture-uri-dark", self.original_wallpaper_uri_dark)
+        else:
+            return
+        # Generated stills are deliberately not deleted here. Plasma/GNOME may
+        # still reference the current one if restoring the original failed, and
+        # deleting it would leave the desktop pointing at a missing file. Disk
+        # use is already bounded by _prune_static_wallpapers().
 
     def _active_playlist_videos(self):
         """Return the playable files of the currently armed playlist. This is
@@ -1311,6 +1556,7 @@ class VideoPlayer(BasePlayer):
             self._last_video_path = None
             # Persist the per-monitor assignment so it survives an (unexpected)
             # crash or restart instead of reverting to a single shared video.
+            self._preserve_gui_owned_config()
             ConfigUtil().save(self.config)
             self.data_source = data_source
             return
@@ -1318,6 +1564,7 @@ class VideoPlayer(BasePlayer):
         target = self._pick_shuffle_video()
         if target is None:
             return
+        logger.info(f"[Shuffle] -> {target}")
         self._set_source_everywhere(data_source, target)
 
     def _set_source_everywhere(self, data_source, target):
@@ -1332,6 +1579,7 @@ class VideoPlayer(BasePlayer):
         else:
             self.config[CONFIG_KEY_DATA_SOURCE] = target
         self._last_video_path = target
+        self._preserve_gui_owned_config()
         ConfigUtil().save(self.config)
         self.data_source = self.config[CONFIG_KEY_DATA_SOURCE]
 
@@ -1361,7 +1609,7 @@ class VideoPlayer(BasePlayer):
         interval_ms = interval_min * 60 * 1000
         self._shuffle_timer_id = GLib.timeout_add(interval_ms, self._shuffle_tick)
 
-    def reload_shuffle(self):
+    def reload_shuffle(self, pick_now=True):
         self.reload_config()
         if self._shuffle_timer_id is not None:
             GLib.source_remove(self._shuffle_timer_id)
@@ -1371,17 +1619,45 @@ class VideoPlayer(BasePlayer):
         # shuffle/independent settings are (re)applied.
         self._independent_seeded = False
         self._setup_shuffle()
-        self._shuffle_once()
+        if pick_now:
+            self._shuffle_once()
         # An explicit playlist apply should also bring a previously-stopped
         # wallpaper back onto the screen.
         self.ensure_wallpaper_visible()
 
+    def arm_shuffle(self):
+        """Re-arm playlist rotation/timer without replacing the current video."""
+        self.reload_shuffle(pick_now=False)
+
     def reload_config(self):
+        previous_static = None
+        if self.config is not None:
+            previous_static = bool(self.config.get(CONFIG_KEY_STATIC_WALLPAPER))
         self.config = ConfigUtil().load()
         # The window-state handler may become relevant (Or the bundled GNOME
         # Shell extension may have just been enabled) after start -- e.g. the
         # user turned on "Pause when maximized window" from the menu.
         self._ensure_window_handler()
+        static_now = bool(self.config.get(CONFIG_KEY_STATIC_WALLPAPER))
+        if (
+            previous_static is not None
+            and previous_static != static_now
+            and self.config.get(CONFIG_KEY_MODE) == MODE_VIDEO
+        ):
+            # Apply the toggle immediately instead of waiting for a restart.
+            # Deferred so the D-Bus property call that changed the config is
+            # not blocked by frame extraction and blurring.
+            GLib.idle_add(self._apply_static_wallpaper_mode, static_now)
+
+    def _apply_static_wallpaper_mode(self, static):
+        try:
+            if static:
+                self.set_static_wallpaper()
+            else:
+                self.set_original_wallpaper()
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[StaticWallpaper] applying toggle failed: {e}")
+        return GLib.SOURCE_REMOVE
 
     def quit_player(self):
         self.set_original_wallpaper()
@@ -1407,10 +1683,24 @@ def main():
     _redirect_stderr_to_file()
     bus = SessionBus()
     app = VideoPlayer()
+    published = False
     try:
         bus.publish(DBUS_NAME_PLAYER, app)
+        published = True
     except RuntimeError as e:
         logger.error(e)
+
+    if published and isinstance(app.window_handler, KWinWindowHandler):
+        # The KWin script was loaded during construction, possibly before the
+        # player owned its D-Bus name, so its first report can be lost. Reload
+        # it shortly after publishing to replay the current window state.
+        def _refresh():
+            if app.window_handler.needs_refresh():
+                app.window_handler.refresh()
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(500, _refresh)
+
     app.run(sys.argv)
 
 

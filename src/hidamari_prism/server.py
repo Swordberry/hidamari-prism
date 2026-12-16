@@ -14,6 +14,8 @@ from hidamari_prism.commons import (
     CONFIG_KEY_BLUR_RADIUS,
     CONFIG_KEY_DATA_SOURCE,
     CONFIG_KEY_DONATE_ONCE,
+    CONFIG_KEY_HARDWARE_ACCEL,
+    CONFIG_KEY_HARDWARE_ACCEL_AUTOFALLBACK,
     CONFIG_KEY_LAUNCH_COUNT,
     CONFIG_KEY_MODE,
     CONFIG_KEY_MUTE,
@@ -24,14 +26,12 @@ from hidamari_prism.commons import (
     CONFIG_KEY_SHUFFLE_ACTIVE,
     CONFIG_KEY_SHUFFLE_ENABLED,
     CONFIG_KEY_SHUFFLE_INDEPENDENT,
-    CONFIG_KEY_HARDWARE_ACCEL,
-    CONFIG_KEY_HARDWARE_ACCEL_AUTOFALLBACK,
-    HARDWARE_ACCEL_AUTO,
     CONFIG_KEY_STATIC_WALLPAPER,
     CONFIG_KEY_SYSTRAY,
     CONFIG_KEY_VOLUME,
     DBUS_NAME_PLAYER,
     DBUS_NAME_SERVER,
+    HARDWARE_ACCEL_AUTO,
     LOGGER_NAME,
     MODE_NULL,
     MODE_STREAM,
@@ -43,7 +43,14 @@ from hidamari_prism.menu import show_systray_icon
 from hidamari_prism.monitor import Monitors
 from hidamari_prism.player.video_player import main as video_player_main
 from hidamari_prism.player.web_player import main as web_player_main
-from hidamari_prism.utils import ConfigUtil, EndSessionHandler, get_video_paths
+from hidamari_prism.utils import (
+    ConfigUtil,
+    EndSessionHandler,
+    ensure_environment_profile,
+    get_video_paths,
+    is_kde,
+    kde_restore_wallpaper_snapshot,
+)
 
 loop = GLib.MainLoop()
 logger = logging.getLogger(LOGGER_NAME)
@@ -122,6 +129,10 @@ class Hidamari_PrismServer:
             ConfigUtil().generate_template()
         self._load_config()
 
+        # Detect/store the desktop environment on first launch so the app has a
+        # stable profile to select the proper code paths for this system.
+        ensure_environment_profile()
+
         # A fresh launch re-probes hardware decoding: clear the auto-fallback
         # flag so "auto" mode starts on hardware again this session (the
         # watchdog may set it later if this GPU's decoder misbehaves).
@@ -143,12 +154,37 @@ class Hidamari_PrismServer:
         if not args.background:
             self.show_gui()
 
+        # KDE login: plasmashell may not be ready when the player maps its
+        # desktop window. Re-present shortly after start so autostart shows
+        # the live wallpaper without a manual Start.
+        if is_kde() and getattr(args, "background", False):
+            GLib.timeout_add_seconds(3, self._kde_autostart_present)
+            GLib.timeout_add_seconds(8, self._kde_autostart_present)
+
         logger.info("[Server] Started")
+
+    def _kde_autostart_present(self):
+        try:
+            player = get_instance(DBUS_NAME_PLAYER)
+            if player:
+                player.start_wallpaper()
+                logger.info("[Server] KDE autostart presented live wallpaper")
+        except Exception as e:
+            logger.warning(f"[Server] KDE autostart present failed: {e}")
+        return False
 
     def _load_config(self):
         self.config = ConfigUtil().load()
 
     def _save_config(self):
+        # GUI owns playlists/shuffle; preserve disk values to avoid overwriting edits.
+        try:
+            latest = ConfigUtil().load()
+            for key in (CONFIG_KEY_PLAYLISTS, CONFIG_KEY_SHUFFLE):
+                if key in latest:
+                    self.config[key] = latest[key]
+        except Exception:
+            pass
         ConfigUtil().save(self.config)
 
     def _setup_player(self, mode, data_source=None, monitor=None):
@@ -161,6 +197,8 @@ class Hidamari_PrismServer:
             self.config[CONFIG_KEY_DATA_SOURCE][monitor] = data_source
         if data_source is not None:
             self.config[CONFIG_KEY_DATA_SOURCE]["Default"] = data_source
+        # Persist mode/data_source so restart/autostart resumes the last selection.
+        self._save_config()
 
         # Tear down the old player by terminating/killing its process below.
         # We deliberately do NOT do a synchronous DBus ``quit_player()`` here:
@@ -196,8 +234,10 @@ class Hidamari_PrismServer:
             self.player_process.start()
             self._player_count += 1
 
-        # Refresh systray icon if the mode changed
-        if self.config[CONFIG_KEY_SYSTRAY]:
+        # Refresh systray icon if the mode changed. A background launch (`-b`)
+        # always gets a tray icon: it is the only way to reach the control
+        # panel without putting a window in the taskbar.
+        if self.config[CONFIG_KEY_SYSTRAY] or getattr(self.args, "background", False):
             if self._prev_mode != self.mode:
                 if self.sys_icon_process:
                     self.sys_icon_process.terminate()
@@ -213,6 +253,33 @@ class Hidamari_PrismServer:
                 self.sys_icon_process.start()
             self._prev_mode = self.mode
 
+    def _ensure_systray(self):
+        """Make sure the tray icon is running when it should be.
+
+        The tray can die independently (e.g. closed/crashed). Reopen it so the
+        control menu is always available after autostart or GUI reopen.
+        """
+        should_show = self.config.get(CONFIG_KEY_SYSTRAY) or getattr(self.args, "background", False)
+        if not should_show:
+            return
+        if self.sys_icon_process and self.sys_icon_process.is_alive():
+            return
+        logger.info("[Server] (re)starting systray")
+        self.sys_icon_process = Process(
+            name="hidamari_prism-systray",
+            target=show_systray_icon,
+            args=(self.mode, self.localedir),
+        )
+        self.sys_icon_process.start()
+
+    def _ensure_wallpaper_visible(self):
+        player = get_instance(DBUS_NAME_PLAYER)
+        if player:
+            try:
+                player.start_wallpaper()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[Server] couldn't ensure wallpaper visible: {e}")
+
     def video(self, video_path=None, monitor=None):
         # Prefer swapping media in place on the already-running player process
         # rather than killing and re-spawning it. A fresh VLC instance initializes
@@ -225,6 +292,7 @@ class Hidamari_PrismServer:
             if player is not None and self.player_process and self.player_process.is_alive():
                 try:
                     player.set_media_on_all(video_path)
+                    self._ensure_wallpaper_visible()
                     return
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[Server] in-place media swap failed, will respawn: {e}")
@@ -254,23 +322,26 @@ class Hidamari_PrismServer:
         if nothing is currently playing), then let the player shuffle through it."""
         logger.info("[Server] apply_playlist_shuffle called")
         self.config = ConfigUtil().load()
-        shuffle_config = self.config.get(CONFIG_KEY_SHUFFLE, {}) or {}
         if self.config[CONFIG_KEY_MODE] == MODE_NULL:
             # Nothing is playing: start a wallpaper from the active playlist
             # (random when shuffled, first-in-order otherwise).
             self._autostart_shuffle_video()
-        # Always let the player re-arm: sets up the rotation timer (ordered or
-        # shuffled) and applies the next wallpaper from the active playlist.
+        # Apply playlist now: re-arm rotation and pick from the active playlist.
         player = get_instance(DBUS_NAME_PLAYER)
         if player:
             player.reload_shuffle()
+        self._ensure_wallpaper_visible()
 
     def reload_shuffle_settings(self):
-        """Tell the player to reload shuffle config (e.g. after the
-        per-monitor independent flag changed) and apply it immediately."""
+        """Tell the player to reload shuffle config and re-arm rotation.
+        Does not force a new wallpaper selection."""
         player = get_instance(DBUS_NAME_PLAYER)
         if player:
-            player.reload_shuffle()
+            if hasattr(player, "arm_shuffle"):
+                player.arm_shuffle()
+            else:
+                player.reload_shuffle()
+        self._ensure_wallpaper_visible()
 
     def play_playlist_video(self, video_path=None):
         """Play a specific video wallpaper immediately on every display."""
@@ -302,6 +373,7 @@ class Hidamari_PrismServer:
                 pass
         else:
             raise ValueError("[Server] Unknown mode")
+        self._ensure_wallpaper_visible()
 
     def apply_hardware_accel(self):
         """Re-create the player so the hardware-acceleration preference takes
@@ -387,14 +459,15 @@ class Hidamari_PrismServer:
         if player:
             player.stop_wallpaper()
 
-    @staticmethod
-    def start_wallpaper():
+    def start_wallpaper(self):
+        self._ensure_systray()
         player = get_instance(DBUS_NAME_PLAYER)
         if player:
             player.start_wallpaper()
 
     def show_gui(self):
         """Show main GUI"""
+        self._ensure_systray()
         self.gui_process = Process(
             name="hidamari_prism-gui",
             target=gui_main,
@@ -407,6 +480,16 @@ class Hidamari_PrismServer:
         self.gui_process.start()
 
     def quit(self):
+        # Restore the user's Plasma wallpaper before the player is terminated.
+        # The player is stopped with SIGTERM (see below), so its own
+        # ``set_original_wallpaper`` shutdown path would not run and the
+        # generated static frame would otherwise stay as the desktop
+        # background after quitting.
+        if is_kde():
+            try:
+                kde_restore_wallpaper_snapshot()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[Server] couldn't restore KDE wallpaper: {e}")
         # Do NOT do a synchronous DBus ``quit_player()`` here (see the note in
         # ``_setup_player``): that call only returns after the player's
         # window.cleanup() finishes, which can block forever on a wedged VLC
@@ -543,7 +626,11 @@ def get_instance(dbus_name):
 def main(version, pkgdatadir, localedir, args):
     server = get_instance(DBUS_NAME_SERVER)
     if server is not None:
-        server.show_gui()
+        # A second launch only raises the control panel when it was asked for
+        # explicitly. Background launches (`-b`, e.g. autostart/session restore)
+        # must stay silent instead of popping a window into the taskbar.
+        if not args.background:
+            server.show_gui()
     else:
         # Pause before launching
         time.sleep(args.p)
