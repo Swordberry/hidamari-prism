@@ -10,7 +10,7 @@ BUILD_DIR="build-flatpak"
 BUNDLE="hidamari_prism-playlists.flatpak"
 
 echo "==> Building (downloads & compiles VLC etc., may take a while)..."
-flatpak-builder --force-clean --ccache --disable-rofiles-fuse "$BUILD_DIR" "$MANIFEST"
+flatpak run org.flatpak.Builder --force-clean --ccache --disable-rofiles-fuse "$BUILD_DIR" "$MANIFEST"
 
 echo "==> Exporting bundle..."
 flatpak build-export "repo" "$BUILD_DIR"

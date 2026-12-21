@@ -6,3 +6,17 @@ Terminal=false
 Type=Application
 Categories=GTK;Utility;
 StartupNotify=true
+
+Actions=show;start-wallpaper;stop-wallpaper;
+
+[Desktop Action show]
+Name=Show Hidamari Prism
+Exec=hidamari_prism
+
+[Desktop Action start-wallpaper]
+Name=Start Wallpaper
+Exec=hidamari_prism --start-wallpaper
+
+[Desktop Action stop-wallpaper]
+Name=Stop Wallpaper
+Exec=hidamari_prism --stop-wallpaper

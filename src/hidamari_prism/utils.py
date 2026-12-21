@@ -9,9 +9,14 @@ from pprint import pformat
 
 import gi
 
-gi.require_version("Wnck", "3.0")
+try:
+    gi.require_version("Wnck", "3.0")
+    from gi.repository import Wnck
+except (ValueError, ImportError):
+    Wnck = None
+
 import pydbus
-from gi.repository import Gio, GLib, Wnck
+from gi.repository import Gio, GLib
 
 from hidamari_prism.commons import (
     AUTOSTART_DESKTOP_CONTENT,
@@ -221,12 +226,32 @@ def get_video_paths():
     """Return the playable wallpaper files (videos *and* static images) in the
     Hidamari Prism folder. Images are included so they can be used as static
     wallpapers alongside videos."""
+    # Prefer configured dir; fall back to common locations when the configured
+    # path is unavailable (e.g. sandbox/portal differences).
+    candidates = [VIDEO_WALLPAPER_DIR]
+    home = os.environ.get("HOME", "")
+    for path in (
+        os.path.join(home, "Videos", "Hidamari_Prism"),
+        os.path.join(home, "Hidamari_Prism"),
+    ):
+        if path not in candidates:
+            candidates.append(path)
+    base_dir = next((p for p in candidates if os.path.isdir(p)), None)
+    if base_dir is None:
+        return []
     file_list = []
-    for filename in os.listdir(VIDEO_WALLPAPER_DIR):
-        filepath = os.path.join(VIDEO_WALLPAPER_DIR, filename)
-        file = Gio.file_new_for_path(filepath)
-        info = file.query_info("standard::content-type", Gio.FileQueryInfoFlags.NONE, None)
-        mime_type = info.get_content_type()
+    try:
+        names = os.listdir(base_dir)
+    except OSError:
+        return []
+    for filename in names:
+        filepath = os.path.join(base_dir, filename)
+        try:
+            file = Gio.file_new_for_path(filepath)
+            info = file.query_info("standard::content-type", Gio.FileQueryInfoFlags.NONE, None)
+            mime_type = info.get_content_type() or ""
+        except Exception:
+            continue
         if "video" in mime_type or "image" in mime_type:
             file_list.append(filepath)
     return sorted(file_list)
@@ -371,16 +396,22 @@ class EndSessionHandler:
         self.on_end_session = on_end_session
 
         if is_gnome():
-            session_bus = pydbus.SessionBus()
-            proxy = session_bus.get("org.gnome.SessionManager")
-            client_id = proxy.RegisterClient("", "")
-            self.session_client = session_bus.get("org.gnome.SessionManager", client_id)
-            self.session_client.QueryEndSession.connect(self.__query_end_session_handler_gnome)
-            self.session_client.EndSession.connect(self.__end_session_handler_gnome)
+            try:
+                session_bus = pydbus.SessionBus()
+                proxy = session_bus.get("org.gnome.SessionManager")
+                client_id = proxy.RegisterClient("", "")
+                self.session_client = session_bus.get("org.gnome.SessionManager", client_id)
+                self.session_client.QueryEndSession.connect(self.__query_end_session_handler_gnome)
+                self.session_client.EndSession.connect(self.__end_session_handler_gnome)
+            except Exception as e:
+                logger.debug(f"[EndSessionHandler] GNOME session registration unavailable: {e}")
         else:
-            system_bus = pydbus.SystemBus()
-            proxy = system_bus.get(".login1")
-            proxy.PrepareForShutdown.connect(self.__end_session_handler)
+            try:
+                system_bus = pydbus.SystemBus()
+                proxy = system_bus.get(".login1")
+                proxy.PrepareForShutdown.connect(self.__end_session_handler)
+            except Exception as e:
+                logger.debug(f"[EndSessionHandler] login1 unavailable: {e}")
 
     def __end_session_response_gnome(self, ok=True):
         if ok:
@@ -442,6 +473,8 @@ class WindowHandler:
     """
 
     def __init__(self, on_window_state_changed: callable, get_monitor_rects=None):
+        if Wnck is None:
+            raise RuntimeError("Wnck is not available")
         self.on_window_state_changed = on_window_state_changed
         self.get_monitor_rects = get_monitor_rects
         self.screen = Wnck.Screen.get_default()

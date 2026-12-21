@@ -25,11 +25,15 @@ class MonitorInfo:
     @staticmethod
     def get_unique_monitor_count():
         display = Gdk.Display.get_default()
+        if display is None:
+            return 0
         return display.get_n_monitors()
 
     @staticmethod
     def monitors():
         display = Gdk.Display.get_default()
+        if display is None:
+            return []
         n_monitors = display.get_n_monitors()
         monitors = []
 

@@ -553,6 +553,11 @@ class VideoPlayer(BasePlayer):
         window.set_accept_focus(False)
         window.set_focus_on_map(False)
         window.set_can_focus(False)
+        try:
+            window.set_skip_taskbar_hint(True)
+            window.set_skip_pager_hint(True)
+        except Exception:
+            pass
         # Pass pointer/input events straight through the wallpaper window so the
         # full-screen surface can never block the compositor's auto-hiding
         # dock/taskbar from revealing on hover (seen with an external monitor at
@@ -1681,6 +1686,16 @@ class VideoPlayer(BasePlayer):
 
 def main():
     _redirect_stderr_to_file()
+    # KDE Wayland Flatpak sessions may have no X11 DISPLAY. The server process
+    # forces GDK_BACKEND=x11 for legacy GNOME/X11; don't inherit that when it
+    # would make Gdk unable to open a display. GNOME/X11 path unchanged.
+    if is_kde() and is_wayland() and (not os.environ.get("DISPLAY")) and os.environ.get("WAYLAND_DISPLAY"):
+        # Prefer XWayland for VLC embedding when available (VLC uses XID).
+        if os.path.exists("/tmp/.X11-unix/X0"):
+            os.environ.setdefault("DISPLAY", ":0")
+            os.environ.setdefault("GDK_BACKEND", "x11")
+        else:
+            os.environ.setdefault("GDK_BACKEND", "wayland")
     bus = SessionBus()
     app = VideoPlayer()
     published = False

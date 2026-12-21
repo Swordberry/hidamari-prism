@@ -23,7 +23,7 @@ from hidamari_prism.commons import (
 )
 from hidamari_prism.menu import build_menu
 from hidamari_prism.player.base_player import BasePlayer
-from hidamari_prism.utils import ConfigUtil
+from hidamari_prism.utils import ConfigUtil, is_kde, is_wayland
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -185,6 +185,9 @@ class WebPlayer(BasePlayer):
 
 def main():
     setup_render_device()
+    # Same as video player: avoid forced-x11/no-DISPLAY failure on KDE Wayland.
+    if is_kde() and is_wayland() and (not os.environ.get("DISPLAY")) and os.environ.get("WAYLAND_DISPLAY"):
+        os.environ.setdefault("GDK_BACKEND", "wayland")
     bus = SessionBus()
     app = WebPlayer()
     try:

@@ -6,11 +6,16 @@ import threading
 
 import gi
 
-gi.require_version("GnomeDesktop", "4.0")
-from gi.repository import GdkPixbuf, Gio, GLib, GnomeDesktop
+from gi.repository import GdkPixbuf, Gio, GLib
 
 from hidamari_prism.commons import LOGGER_NAME
 from hidamari_prism.utils import is_flatpak, is_static_image
+
+try:
+    gi.require_version("GnomeDesktop", "4.0")
+    from gi.repository import GnomeDesktop
+except (ValueError, ImportError):
+    GnomeDesktop = None
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -35,6 +40,8 @@ def _generate_thumbnail_flatpak(filename):
 def generate_thumbnail(filename):
     """Generate and cache a thumbnail. Returns its path, or None if one can't
     be produced (e.g. no usable thumbnailer, or it failed)."""
+    if GnomeDesktop is None:
+        return None
     factory = GnomeDesktop.DesktopThumbnailFactory()
     mtime = os.path.getmtime(filename)
     file = Gio.file_new_for_path(filename)

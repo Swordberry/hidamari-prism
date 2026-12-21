@@ -1,5 +1,7 @@
 import logging
 import multiprocessing as mp
+import subprocess
+import sys
 import os
 import random
 import signal
@@ -38,8 +40,74 @@ from hidamari_prism.commons import (
     MODE_VIDEO,
     MODE_WEBPAGE,
 )
-from hidamari_prism.gui.control import main as gui_main
 from hidamari_prism.menu import show_systray_icon
+
+
+def _gui_process_main(version, pkgdatadir, localedir):
+    """Launch GUI with a best-effort display environment.
+
+    The server may run as a background/autostart process without Wayland/X11
+    display variables in its environment; GTK then crashes during startup.
+    This only fills missing variables and never overrides existing ones.
+    """
+    try:
+        uid = os.getuid()
+    except Exception:
+        uid = None
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or (f"/run/user/{uid}" if uid is not None else None)
+    if runtime_dir and not os.environ.get("XDG_RUNTIME_DIR"):
+        os.environ["XDG_RUNTIME_DIR"] = runtime_dir
+    if runtime_dir and os.path.isdir(runtime_dir):
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            # Prefer the common Wayland socket names; pick the first existing one.
+            for name in ("wayland-0", "wayland-1", "wayland-2"):
+                if os.path.exists(os.path.join(runtime_dir, name)):
+                    os.environ["WAYLAND_DISPLAY"] = name
+                    break
+            else:
+                try:
+                    for name in sorted(os.listdir(runtime_dir)):
+                        if name.startswith("wayland-") and not name.endswith(".lock"):
+                            os.environ["WAYLAND_DISPLAY"] = name
+                            break
+                except OSError:
+                    pass
+        if not os.environ.get("DISPLAY"):
+            # X11 sessions may expose :0; don't guess beyond common default.
+            if os.path.exists("/tmp/.X11-unix/X0") or os.path.exists(os.path.join(runtime_dir, "X0")):
+                os.environ["DISPLAY"] = ":0"
+    if not os.environ.get("XDG_SESSION_TYPE"):
+        if os.environ.get("WAYLAND_DISPLAY"):
+            os.environ["XDG_SESSION_TYPE"] = "wayland"
+        elif os.environ.get("DISPLAY"):
+            os.environ["XDG_SESSION_TYPE"] = "x11"
+    # Import GTK/GUI lazily inside the child process. Importing it in the
+    # server process (forkserver parent) can leave GTK/Gdk initialized in a
+    # bad state for the spawned GUI child on Wayland.
+    from hidamari_prism.gui.control import main as gui_main
+    gui_main(version, pkgdatadir, localedir)
+
+
+def _systray_process_main(mode, localedir):
+    """Run tray in an isolated process (restored old menu/icon).
+
+    On KDE Wayland, the GTK/AppIndicator tray can segfault on the native
+    Wayland backend on some systems. Use XWayland for this tray process only
+    when available. This does not affect GNOME/X11 and does not touch the
+    wallpaper player process.
+    """
+    try:
+        kde_wayland = os.environ.get("XDG_SESSION_TYPE") == "wayland" and ("KDE" in (os.environ.get("XDG_CURRENT_DESKTOP", "").upper()) or os.environ.get("KDE_FULL_SESSION"))
+        if kde_wayland:
+            if not os.environ.get("DISPLAY") and (os.path.exists("/tmp/.X11-unix/X0") or os.path.exists(f"/run/user/{os.getuid()}/X0")):
+                os.environ["DISPLAY"] = ":0"
+            # Prefer X11 backend for GTK tray on KDE Wayland to avoid native
+            # Wayland segfaults seen on this system.
+            if os.environ.get("DISPLAY"):
+                os.environ.setdefault("GDK_BACKEND", "x11")
+    except Exception:
+        pass
+    show_systray_icon(mode, localedir)
 from hidamari_prism.monitor import Monitors
 from hidamari_prism.player.video_player import main as video_player_main
 from hidamari_prism.player.web_player import main as web_player_main
@@ -49,6 +117,7 @@ from hidamari_prism.utils import (
     ensure_environment_profile,
     get_video_paths,
     is_kde,
+    is_wayland,
     kde_restore_wallpaper_snapshot,
 )
 
@@ -149,6 +218,9 @@ class Hidamari_PrismServer:
 
         # Player process
         self.reload()
+        # Fallback: some startup paths (or a slow first setup) can miss showing
+        # the wallpaper; ensure a live player exists when mode is video/stream.
+        GLib.timeout_add_seconds(2, self._ensure_player_running)
 
         # Show main GUI
         if not args.background:
@@ -161,6 +233,8 @@ class Hidamari_PrismServer:
             GLib.timeout_add_seconds(3, self._kde_autostart_present)
             GLib.timeout_add_seconds(8, self._kde_autostart_present)
 
+        # Ensure tray stays available (e.g. after close/reopen/autostart races).
+        GLib.timeout_add_seconds(5, self._periodic_systray_check)
         logger.info("[Server] Started")
 
     def _kde_autostart_present(self):
@@ -231,7 +305,18 @@ class Hidamari_PrismServer:
         else:
             raise ValueError("[Server] Unknown mode")
         if self.player_process is not None:
-            self.player_process.start()
+            # Never let a forced x11 backend leak into the player on KDE Wayland
+            # when no X11 display exists; it prevents Gdk from initializing.
+            env_backup = os.environ.get("GDK_BACKEND")
+            if is_kde() and is_wayland() and not os.environ.get("DISPLAY") and os.environ.get("WAYLAND_DISPLAY"):
+                os.environ["GDK_BACKEND"] = "wayland"
+            try:
+                self.player_process.start()
+            finally:
+                if env_backup is None:
+                    os.environ.pop("GDK_BACKEND", None)
+                else:
+                    os.environ["GDK_BACKEND"] = env_backup
             self._player_count += 1
 
         # Refresh systray icon if the mode changed. A background launch (`-b`)
@@ -241,17 +326,16 @@ class Hidamari_PrismServer:
             if self._prev_mode != self.mode:
                 if self.sys_icon_process:
                     self.sys_icon_process.terminate()
-                    self.sys_icon_process.join(timeout=3)
-                    if self.sys_icon_process.is_alive():
-                        self.sys_icon_process.kill()
-                        self.sys_icon_process.join(timeout=1)
                 self.sys_icon_process = Process(
                     name="hidamari_prism-systray",
-                    target=show_systray_icon,
+                    target=_systray_process_main,
                     args=(mode, self.localedir),
                 )
                 self.sys_icon_process.start()
-            self._prev_mode = self.mode
+                self._prev_mode = self.mode
+            else:
+                # Also ensure tray exists (e.g. first start, or crashed).
+                self._ensure_systray()
 
     def _ensure_systray(self):
         """Make sure the tray icon is running when it should be.
@@ -262,12 +346,27 @@ class Hidamari_PrismServer:
         should_show = self.config.get(CONFIG_KEY_SYSTRAY) or getattr(self.args, "background", False)
         if not should_show:
             return
-        if self.sys_icon_process and self.sys_icon_process.is_alive():
-            return
+        proc = self.sys_icon_process
+        if proc is not None:
+            # Reap exited/zombie process so we can detect death and restart.
+            if proc.exitcode is not None:
+                try:
+                    proc.join(timeout=0)
+                except Exception:
+                    pass
+                self.sys_icon_process = None
+            elif proc.is_alive():
+                return
+            else:
+                try:
+                    proc.join(timeout=0)
+                except Exception:
+                    pass
+                self.sys_icon_process = None
         logger.info("[Server] (re)starting systray")
         self.sys_icon_process = Process(
             name="hidamari_prism-systray",
-            target=show_systray_icon,
+            target=_systray_process_main,
             args=(self.mode, self.localedir),
         )
         self.sys_icon_process.start()
@@ -310,8 +409,11 @@ class Hidamari_PrismServer:
         if player:
             player.pause_playback()
 
-    @staticmethod
-    def start_playback():
+    def start_playback(self):
+        try:
+            self._ensure_systray()
+        except Exception:
+            pass
         player = get_instance(DBUS_NAME_PLAYER)
         if player:
             player.start_playback()
@@ -388,6 +490,30 @@ class Hidamari_PrismServer:
             logger.info("[Server] apply_hardware_accel: no video player to recreate")
             return
         self._setup_player(mode)
+
+    def _ensure_player_running(self):
+        try:
+            mode = self.config.get(CONFIG_KEY_MODE)
+            if mode not in (MODE_VIDEO, MODE_STREAM):
+                return False
+            if self.player_process and self.player_process.is_alive():
+                # Also ensure wallpaper is visible (KDE autostart timing).
+                self._ensure_wallpaper_visible()
+                return False
+            logger.warning("[Server] player missing at startup; reloading")
+            self.reload()
+        except Exception as e:
+            logger.warning(f"[Server] ensure player running failed: {e}")
+        return False
+
+    def _periodic_systray_check(self):
+        try:
+            should_show = self.config.get(CONFIG_KEY_SYSTRAY) or getattr(self.args, "background", False)
+            if should_show:
+                self._ensure_systray()
+        except Exception:
+            pass
+        return True
 
     def _autostart_shuffle_video(self):
         """If an active playlist is armed with valid files and nothing is
@@ -468,16 +594,71 @@ class Hidamari_PrismServer:
     def show_gui(self):
         """Show main GUI"""
         self._ensure_systray()
-        self.gui_process = Process(
-            name="hidamari_prism-gui",
-            target=gui_main,
-            args=(
-                self.version,
-                self.pkgdatadir,
-                self.localedir,
+        # Launch GUI as a separate process. Using multiprocessing fork/forkserver
+        # can inherit GTK state and crash on Wayland; a plain subprocess starts
+        # cleanly.
+        env = os.environ.copy()
+        try:
+            uid = os.getuid()
+        except Exception:
+            uid = None
+        runtime_dir = env.get("XDG_RUNTIME_DIR") or (f"/run/user/{uid}" if uid is not None else None)
+        if runtime_dir:
+            env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+            if not env.get("WAYLAND_DISPLAY") and os.path.isdir(runtime_dir):
+                for name in ("wayland-0", "wayland-1", "wayland-2"):
+                    if os.path.exists(os.path.join(runtime_dir, name)):
+                        env["WAYLAND_DISPLAY"] = name
+                        break
+            if not env.get("DISPLAY") and (os.path.exists("/tmp/.X11-unix/X0") or (runtime_dir and os.path.exists(os.path.join(runtime_dir, "X0")))):
+                env["DISPLAY"] = ":0"
+        if not env.get("XDG_SESSION_TYPE"):
+            if env.get("WAYLAND_DISPLAY"):
+                env["XDG_SESSION_TYPE"] = "wayland"
+            elif env.get("DISPLAY"):
+                env["XDG_SESSION_TYPE"] = "x11"
+        # The server process forces GDK_BACKEND=x11 for legacy GNOME/X11 behavior.
+        # On KDE Wayland that prevents the control window from appearing; prefer
+        # the native Wayland backend when a Wayland display is available.
+        if is_kde() and env.get("WAYLAND_DISPLAY"):
+            env["GDK_BACKEND"] = "wayland"
+        elif env.get("WAYLAND_DISPLAY") and not env.get("DISPLAY"):
+            # No X11 display available; don't force x11.
+            env.pop("GDK_BACKEND", None)
+        # Run GUI in a clean process. The in-process multiprocessing GUI path can
+        # crash on KDE Wayland due to inherited GTK state in the server.
+        if os.path.exists("/app/share/hidamari_prism/hidamari_prism"):
+            py_path = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = "/app/share/hidamari_prism" + ((":" + py_path) if py_path else "")
+        env["HIDAMARI_GUI_VERSION"] = str(self.version)
+        env["HIDAMARI_GUI_PKGDATADIR"] = str(self.pkgdatadir)
+        env["HIDAMARI_GUI_LOCALEDIR"] = str(self.localedir)
+        gui_cmd = [
+            sys.executable,
+            "-c",
+            (
+                "import os,sys; sys.argv=['hidamari_prism-gui']; "
+                "from hidamari_prism.gui.control import main; "
+                "main(os.environ.get('HIDAMARI_GUI_VERSION','devel'),"
+                "os.environ.get('HIDAMARI_GUI_PKGDATADIR','/usr/share/hidamari_prism'),"
+                "os.environ.get('HIDAMARI_GUI_LOCALEDIR','/usr/share/locale'))"
             ),
-        )
-        self.gui_process.start()
+        ]
+        try:
+            # Reap previous GUI process handle if it already exited.
+            old = getattr(self, "gui_process", None)
+            if isinstance(old, subprocess.Popen) and old.poll() is None:
+                # A GUI is already running; ask it to present via D-Bus activation.
+                try:
+                    bus = SessionBus()
+                    app = bus.get("io.github.swordberry.Hidamari_Prism.gui")
+                    app.Activate({})
+                    return
+                except Exception:
+                    pass
+            self.gui_process = subprocess.Popen(gui_cmd, env=env, start_new_session=True)
+        except Exception as e:
+            logger.error(f"[Server] Failed to launch GUI: {e}")
 
     def quit(self):
         # Restore the user's Plasma wallpaper before the player is terminated.
@@ -497,13 +678,30 @@ class Hidamari_PrismServer:
         # never closes and the whole app hangs. Terminating the process signal
         # stops its video just as well and always returns.
         for process in [self.player_process, self.gui_process, self.sys_icon_process]:
-            if process and process.is_alive():
+            if not process:
+                continue
+            is_running = process.poll() is None if isinstance(process, subprocess.Popen) else process.is_alive()
+            if is_running:
                 process.terminate()
-                process.join(timeout=3)
-                if process.is_alive():
-                    logger.warning(f"[Server] Process {process.name} didn't terminate, killing it")
+                try:
+                    if isinstance(process, subprocess.Popen):
+                        process.wait(timeout=3)
+                    else:
+                        process.join(timeout=3)
+                except Exception:
+                    pass
+                is_running = process.poll() is None if isinstance(process, subprocess.Popen) else process.is_alive()
+                if is_running:
+                    name = getattr(process, "name", "gui")
+                    logger.warning(f"[Server] Process {name} didn't terminate, killing it")
                     process.kill()
-                    process.join(timeout=1)
+                    if isinstance(process, subprocess.Popen):
+                        try:
+                            process.wait(timeout=1)
+                        except Exception:
+                            pass
+                    else:
+                        process.join(timeout=1)
 
         loop.quit()
         logger.info("[Server] Stopped")

@@ -53,6 +53,18 @@ class BasePlayer(Gtk.Application):
 
     def _monitor_detect(self):
         display = Gdk.Display.get_default()
+        if display is None:
+            # Can happen when GDK backend/display env is misconfigured (e.g.
+            # forcing x11 without DISPLAY). Retry briefly so startup races don't
+            # kill the player.
+            logger.error('[Player] No Gdk display available (check GDK_BACKEND/DISPLAY/WAYLAND_DISPLAY)')
+            try:
+                # Give the session a moment to settle, then exit cleanly; server
+                # can restart us.
+                GLib.timeout_add_seconds(2, self.quit_player)
+            except Exception:
+                pass
+            return
         screen = display.get_default_screen()
 
         for i in range(display.get_n_monitors()):

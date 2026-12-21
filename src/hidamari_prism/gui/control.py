@@ -144,6 +144,8 @@ class ControlPanel(Gtk.Application):
                 self.monitors.get_monitor(monitor).set_wallpaper(video_paths["Default"])
 
         self._setup_context_menu()  # setup context menu for selecting monitors
+        self._wallpaper_stopped = False
+        self._sync_wallpaper_toggle_labels()
 
     def _connect_server(self):
         try:
@@ -965,7 +967,16 @@ class ControlPanel(Gtk.Application):
         icon_view.set_text_column(1)
         for idx, video_path in enumerate(videos or []):
             if os.path.isfile(video_path):
-                pixbuf = Gtk.IconTheme().get_default().load_icon("video-x-generic", 160, 0)
+                pixbuf = None
+                icon_theme = Gtk.IconTheme.get_default()
+                if icon_theme is not None:
+                    try:
+                        pixbuf = icon_theme.load_icon("video-x-generic", 160, 0)
+                    except Exception:
+                        pixbuf = None
+                if pixbuf is None:
+                    pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, 160, 90)
+                    pixbuf.fill(0x3d3d3dff)
                 store.append([pixbuf, os.path.basename(video_path), video_path])
                 thread = threading.Thread(target=get_thumbnail, args=(video_path, store, idx))
                 thread.daemon = True
@@ -1083,6 +1094,18 @@ class ControlPanel(Gtk.Application):
         dialog.add_buttons(
             Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK
         )
+        # Default to the user's wallpaper folder when available.
+        for start_dir in (
+            os.path.expanduser("~/Videos/Hidamari_Prism"),
+            os.path.expanduser("~/Videos"),
+            os.path.expanduser("~"),
+        ):
+            if os.path.isdir(start_dir):
+                try:
+                    dialog.set_current_folder(start_dir)
+                except Exception:
+                    pass
+                break
         # Accept videos and common image formats.
         media_filter = Gtk.FileFilter()
         media_filter.set_name(_("Wallpapers (Videos and Images)"))
@@ -1314,11 +1337,31 @@ class ControlPanel(Gtk.Application):
         return False
 
     def on_stop_wallpaper(self, *_):
-        if self.server is not None:
-            try:
+        if self.server is None:
+            return
+        try:
+            if getattr(self, "_wallpaper_stopped", False):
+                self.server.start_wallpaper()
+                self._wallpaper_stopped = False
+            else:
                 self.server.stop_wallpaper()
-            except GLib.Error:
-                pass
+                self._wallpaper_stopped = True
+            self._sync_wallpaper_toggle_labels()
+        except GLib.Error:
+            pass
+
+    def _sync_wallpaper_toggle_labels(self):
+        stopped = getattr(self, "_wallpaper_stopped", False)
+        label = _("Start") if stopped else _("Stop")
+        tooltip = _("Start Wallpaper") if stopped else _("Stop Wallpaper")
+        for obj_id in ("ButtonStopWallpaperVideo", "ButtonStopWallpaperPlaylist", "ButtonStopWallpaperStream", "ButtonStopWallpaperWeb"):
+            btn = self.builder.get_object(obj_id)
+            if btn is not None:
+                try:
+                    btn.set_label(label)
+                    btn.set_tooltip_text(tooltip)
+                except Exception:
+                    pass
 
     def on_quit(self, *_):
         # Fire-and-forget: the server terminates this GUI process, the player
@@ -1340,6 +1383,7 @@ class ControlPanel(Gtk.Application):
         self.set_mute_toggle_icon()
         self.set_scale_volume_sensitive()
         self.set_spin_blur_radius_sensitive()
+        self._sync_wallpaper_toggle_labels()
         toggle_mute: Gtk.ToggleButton = self.builder.get_object("ToggleMute")
         toggle_mute.set_state = self.config[CONFIG_KEY_MUTE]
 
@@ -1404,7 +1448,16 @@ class ControlPanel(Gtk.Application):
             # Show a preview thumbnail for videos; static images get their own
             # thumbnail and fall back to a generic image icon.
             icon_name = "image-x-generic" if is_static_image(video_path) else "video-x-generic"
-            pixbuf = Gtk.IconTheme().get_default().load_icon(icon_name, 96, 0)
+            pixbuf = None
+            icon_theme = Gtk.IconTheme.get_default()
+            if icon_theme is not None:
+                try:
+                    pixbuf = icon_theme.load_icon(icon_name, 96, 0)
+                except Exception:
+                    pixbuf = None
+            if pixbuf is None:
+                pixbuf = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, True, 8, 96, 54)
+                pixbuf.fill(0x3d3d3dff)
             list_store.append([pixbuf, os.path.basename(video_path)])
             thread = threading.Thread(target=get_thumbnail, args=(video_path, list_store, idx))
             thread.daemon = True
@@ -1437,12 +1490,21 @@ def _find_gresource(pkgdatadir):
 
 def main(version="devel", pkgdatadir="/usr/share/hidamari_prism", localedir="/usr/share/locale"):
     init_translations(localedir)
+    if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+        logger.error("[GUI] No display available (WAYLAND_DISPLAY/DISPLAY unset); cannot open control window")
+        return
     gresource = _find_gresource(pkgdatadir)
     if gresource is None:
         logger.error("[GUI] Couldn't find hidamari_prism.gresource. Is Hidamari_Prism installed?")
         return
     Gio.Resource.load(gresource)._register()
-    Gtk.IconTheme.get_default().add_resource_path("/io/github/swordberry/Hidamari_Prism/icons")
+    icon_theme = Gtk.IconTheme.get_default()
+    if icon_theme is not None:
+        icon_theme.add_resource_path("/io/github/swordberry/Hidamari_Prism/icons")
+    else:
+        # On some Wayland/session setups the default icon theme isn't available
+        # during early startup; icons are optional so keep launching the GUI.
+        logger.warning("[GUI] No default Gtk icon theme available; skipping resource icon path")
 
     app = ControlPanel(version, pkgdatadir)
     app.run(sys.argv)

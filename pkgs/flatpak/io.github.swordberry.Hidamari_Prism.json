@@ -9,6 +9,7 @@
         "--share=ipc",
         "--device=dri",
         "--socket=x11",
+        "--socket=wayland",
         "--socket=pulseaudio",
         "--filesystem=xdg-videos:ro",
         "--filesystem=xdg-videos/Hidamari_Prism:create",
